@@ -3,13 +3,15 @@
 
 Metrics (per video and aggregated)
 ----------------------------------
-- triplet_recall  : category-level. GT relations are deduplicated by
-  (subject_category, predicate, object_category). A triplet is recalled at
-  threshold t if some predicted relation with matching labels has tIoU >= t
-  against any GT entry of that triplet.
-- relation_recall : instance-level. Each GT relation entry (one annotated
-  instance with its spans) must be matched one-to-one by a predicted relation
-  with matching labels and tIoU >= t (maximum bipartite matching).
+- triplet_recall  : instance-level (stricter). Each GT relation entry must be
+  matched one-to-one by a predicted relation whose subject label, predicate,
+  and object label ALL match and whose temporal IoU >= t (maximum bipartite
+  matching). Each prediction can be used at most once.
+- relation_recall : instance-level (predicate + timing only). Each GT relation
+  entry must be matched one-to-one by a predicted relation whose predicate
+  matches and whose temporal IoU >= t, without checking subject/object labels.
+  Because triplet_recall adds the subject/object label checks on top of
+  relation_recall, triplet_recall <= relation_recall always holds.
 - object_accuracy : one-to-one matched predicted objects / total predicted
   objects (classification accuracy of the predictions).
 - object_recall   : one-to-one matched predicted objects / total GT objects.
@@ -196,8 +198,30 @@ def _make_label_matcher(alignment):
     return match
 
 
-def relation_recall(pred_rels, gt_rels, threshold, label_match):
-    """Instance-level: one-to-one matched GT relation entries / total GT entries."""
+def _make_predicate_matcher(alignment):
+    if alignment is None:
+        return lambda gt, pred: gt[1] == pred[1]
+    return lambda gt, pred: alignment.get(("predicate", gt[1], pred[1]), "mismatch") != "mismatch"
+
+
+def relation_recall(pred_rels, gt_rels, threshold, predicate_match):
+    """Instance-level: one-to-one matched GT relations by predicate + tIoU >= t
+    (subject/object labels are not checked)."""
+    adjacency = {}
+    for gi, gt in enumerate(gt_rels):
+        hits = []
+        for pi, pred in enumerate(pred_rels):
+            if predicate_match(gt, pred):
+                tiou = compute_tiou(gt[3], pred[3])
+                if tiou >= threshold:
+                    hits.append((tiou, pi))
+        adjacency[gi] = [pi for _, pi in sorted(hits, reverse=True)]
+    return _max_match(adjacency, len(gt_rels))
+
+
+def triplet_recall(pred_rels, gt_rels, threshold, label_match):
+    """Instance-level: one-to-one matched GT relations by full (s, p, o) labels + tIoU >= t.
+    Each prediction can be used at most once, and triplet_recall <= relation_recall always."""
     adjacency = {}
     for gi, gt in enumerate(gt_rels):
         hits = []
@@ -207,23 +231,7 @@ def relation_recall(pred_rels, gt_rels, threshold, label_match):
                 if tiou >= threshold:
                     hits.append((tiou, pi))
         adjacency[gi] = [pi for _, pi in sorted(hits, reverse=True)]
-    return _max_match(adjacency, len(gt_rels))
-
-
-def triplet_recall(pred_rels, gt_rels, threshold, label_match):
-    """Category-level: recalled unique (s, p, o) triplets / total unique triplets."""
-    by_triplet = {}
-    for gt in gt_rels:
-        by_triplet.setdefault(gt[:3], []).append(gt)
-    recalled = 0
-    for entries in by_triplet.values():
-        if any(
-            label_match(gt, pred) and compute_tiou(gt[3], pred[3]) >= threshold
-            for gt in entries
-            for pred in pred_rels
-        ):
-            recalled += 1
-    return recalled, len(by_triplet)
+    return _max_match(adjacency, len(gt_rels)), len(gt_rels)
 
 def object_metrics(pred_objects, gt_objects, alignment):
     def ok(gt_label, pred_label):
@@ -314,11 +322,12 @@ def evaluate_run_dir(run_dir: Path, gt_record: dict, thresholds, strict_only: bo
     rows = []
     for mode, align in modes:
         label_match = _make_label_matcher(align)
+        predicate_match = _make_predicate_matcher(align)
         obj = object_metrics(pred_objects, gt_objects, align)
         attr = attribute_recall(pred_graph, gt_record, align)
         for threshold in thresholds:
             trip_matched, trip_total = triplet_recall(pred_rels, gt_rels, threshold, label_match)
-            rel_matched = relation_recall(pred_rels, gt_rels, threshold, label_match)
+            rel_matched = relation_recall(pred_rels, gt_rels, threshold, predicate_match)
             rows.append({
                 "criterion": mode,
                 "tiou": threshold,
