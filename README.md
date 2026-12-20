@@ -1,143 +1,229 @@
-# VideoSeek: Long-Horizon Video Agent with Tool-Guided Seeking
+# SceneGraphGeneration-ReActFramework
 
-[![Paper](https://img.shields.io/badge/cs.CV-Paper-b31b1b?logo=arxiv&logoColor=red)](https://arxiv.org/abs/2603.20185)
-[![License](https://img.shields.io/badge/License-MIT-red.svg)](https://opensource.org/licenses/MIT)
+An agentic ReAct framework for **Open-Vocabulary Spatio-Temporal Video Scene Graph Generation (VidSGG)** built on top of the [VideoSeek](https://arxiv.org/abs/2603.20185) tool-guided seeking architecture.
 
-<div>
-  <a href="https://jylin.me/">Jingyang Lin</a><sup>1,2</sup>,
-  <a href="https://jialianwu.com/">Jialian Wu</a><sup>1</sup>,
-  <a href="https://joellliu.github.io/">Jiang Liu</a><sup>1</sup>,
-  <a href="https://cs-people.bu.edu/sunxm/">Ximeng Sun</a><sup>1</sup>,
-  <a href="https://zewang95.github.io/">Ze Wang</a><sup>1</sup>,
-  <a href="https://www.xiaodongyu.me/">Xiaodong Yu</a><sup>1</sup>,
-  <a href="https://www.cs.rochester.edu/u/jluo/">Jiebo Luo</a><sup>2</sup>,
-  <a href="https://zicliu.wixsite.com/mysite">Zicheng Liu</a><sup>1</sup>,
-  <a href="https://scholar.google.com/citations?user=bX1YILcAAAAJ">Emad Barsoum</a><sup>1</sup>
-  <br>
-  <sup>1</sup>AMD&emsp; 
-  <sup>2</sup>University of Rochester&emsp; 
-</div>
+Instead of uniformly sampling every frame of a video, the VLM agent actively inspects videos using a coarse-to-fine toolkit — `overview`, `skim`, `focus`, and `answer` — in **Pure ReAct** and **Entity-Anchored ReAct** modes, evaluated on **PVSG** (`vidor`, `epic_kitchen`, `ego4d`) and **SVG2test** (`VSPW`, `SA-V`).
 
-This repository contains the official implementation of the [VideoSeek](https://arxiv.org/abs/2603.20185) agent.
+---
 
-## Introduction
+## Repository Structure
 
-VideoSeek is a long-horizon video agent that leverages video logic flow to actively seek answer-critical evidence instead of exhaustively parsing the full video.
-![alt text](assets/videoseek.png)
+```text
+.
+├── videoseek/                      # Core agent package (SceneGraphAgent, tools, core types)
+├── config/                         # Model and prompt configuration (general.yaml, prompts.yaml)
+├── evaluate_pvsg_benchmark.py      # Multi-key parallel benchmark runner (PVSG & SVG2test)
+├── evaluate_scenegraph.py          # Single-video scene graph agent + strict/lenient evaluator
+├── score_parallel.py               # Parallel LLM-judge lenient semantic scorer for saved runs
+├── report_metrics.py               # Offline metrics & summary reporter (no API calls)
+├── analyze_agent_trajectories.py   # Trajectory & temporal inspection diagnostics (coverage, redundancy, tool shares)
+├── ping_judge.py                   # Health-check script to verify whether a judge model endpoint is alive
+├── output/                         # Saved benchmark predictions, trajectories, and summaries
+└── pyproject.toml                  # Package metadata and dependencies
+```
 
-VideoSeek (w/ subtitles) achieves the best performance while processing only about 1/300 as many frames as the second-best video agent.
+---
 
-Toolkit of the VideoSeek agent, including `<overview>`, `<skim>`, and `<focus>` tools:
-![alt text](assets/toolkit.png)
+## Setup & Installation
 
-- `<overview>`: rapidly scans the entire video to build a coarse storyline and highlight promising intervals. 
-- `<skim>`: takes a quick glance at these candidate intervals at low cost to check whether query-relevant evidence is nearby.
-- `<focus>`: zooms in on a fine-grained clip with dense inspection to obtain answer-critical observations.
+> **Note for macOS (Apple Silicon):** Use **Python 3.11** (not 3.12/3.13) and install `eva-decord` so the video decoder uses precompiled arm64 wheels.
 
+1. **Install `ffmpeg`** (required for video processing):
+   ```bash
+   brew install ffmpeg
+   ```
 
+2. **Create and activate a Python 3.11 Conda environment:**
+   ```bash
+   conda create -n videoseek python=3.11 -y
+   conda activate videoseek
+   ```
 
-## Installation
+3. **Install dependencies and the package:**
+   ```bash
+   # On macOS Apple Silicon, install the prebuilt decord wheel first:
+   pip install eva-decord
 
-1. Create a conda virtual environment and activate it:
+   # Install the package in editable mode:
+   pip install -e .
+   ```
+
+4. **Set API keys:**
+   ```bash
+   export NVIDIA_API_KEY="nvapi-your-key-here"
+   # Optional: comma-separated keys for multi-worker parallel runs
+   export NVIDIA_API_KEYS="nvapi-key1,nvapi-key2,nvapi-key3"
+   ```
+
+---
+
+## Commands & Usage
+
+### 1. Check Judge Model Availability (`ping_judge.py`)
+Sends a quick test request to NVIDIA NIM to verify that the judge model endpoint is responsive and your API key works before launching a long scoring run.
 
 ```bash
-conda create -n videoseek python==3.13
-conda activate videoseek
+python ping_judge.py
 ```
 
-2. Clone the repository:
+---
 
-```bash
-git clone https://github.com/jylins/videoseek
-cd videoseek
-```
+### 2. Run Benchmark with Strict Scoring (`evaluate_pvsg_benchmark.py`)
+Runs the VLM agent across all videos in parallel, saves trajectories and predicted scene graphs, and computes **strict exact-match** object and temporal relation metrics (tIoU $\ge 0.1, 0.3, 0.5$) without invoking an LLM judge (`--no_lenient_semantic`). Automatically resumes and skips videos that already have `evaluation.json`.
 
-3. Install the package:
+* **PVSG Validation — Pure ReAct (Strict Scoring):**
+  ```bash
+  python evaluate_pvsg_benchmark.py \
+    --dataset_root ./datasets \
+    --gt_file "datasets/PVSG dataset.json" \
+    --datasets "vidor,epic_kitchen,ego4d" \
+    --split val \
+    --output_dir output/pvsg_val_benchmark_pure_react \
+    --model_name "openai/nvidia/nemotron-3.5-super-vl-120b-a12b" \
+    --pure_react \
+    --no_lenient_semantic
+  ```
 
-```bash
-pip install -e .
-```
+* **PVSG Validation — Pure ReAct + Entity Anchored (Strict Scoring):**
+  Adds `--entity_anchored` so the agent grounds entities from the initial `overview` inventory before temporal exploration.
+  ```bash
+  python evaluate_pvsg_benchmark.py \
+    --dataset_root ./datasets \
+    --gt_file "datasets/PVSG dataset.json" \
+    --datasets "vidor,epic_kitchen,ego4d" \
+    --split val \
+    --output_dir output/pvsg_val_benchmark_entity_anchored \
+    --model_name "openai/nvidia/nemotron-3.5-super-vl-120b-a12b" \
+    --pure_react --entity_anchored \
+    --no_lenient_semantic
+  ```
 
-Notes:
+* **PVSG Train Split (for error analysis & harness development):**
+  Use `--split train` (and optionally `--limit_per_dataset 50` for faster iteration).
+  ```bash
+  python evaluate_pvsg_benchmark.py \
+    --dataset_root ./datasets \
+    --gt_file "datasets/PVSG dataset.json" \
+    --datasets "vidor" \
+    --split train \
+    --limit_per_dataset 50 \
+    --output_dir output/pvsg_train_benchmark_pure_react \
+    --model_name "openai/nvidia/nemotron-3.5-super-vl-120b-a12b" \
+    --pure_react \
+    --no_lenient_semantic
+  ```
 
-- **`ffmpeg` is required**.
+* **SVG2test Benchmark (Strict Scoring):**
+  Uses `datasets/svg2test_gt.json` and `--datasets "svg2test"` (add `--entity_anchored` for the entity-anchored variant).
+  ```bash
+  python evaluate_pvsg_benchmark.py \
+    --dataset_root ./datasets \
+    --gt_file "datasets/svg2test_gt.json" \
+    --datasets "svg2test" \
+    --split val \
+    --output_dir output/svg2test_val_benchmark_pure_react \
+    --model_name "openai/nvidia/nemotron-3.5-super-vl-120b-a12b" \
+    --pure_react \
+    --no_lenient_semantic
+  ```
 
-## Usage
+---
 
-### CLI
+### 3. Run Lenient Semantic Scoring (`score_parallel.py`)
+Runs an LLM semantic judge in parallel over already-saved `scenegraph_raw.json` predictions to match open-vocabulary synonyms (e.g., `sofa` $\leftrightarrow$ `couch`, `holding` $\leftrightarrow$ `carrying`), caches semantic alignments to `semantic_alignment_cache.json`, and updates each video's `evaluation.json` + `batch_summary.json`.
 
-Please execute `videoseek-cli -h` for help:
-```
-usage: videoseek [-h] --video_path VIDEO_PATH --user_query USER_QUERY [--subtitle_path SUBTITLE_PATH] [--output_dir OUTPUT_DIR] [--verbose] [--model_name MODEL_NAME] [--api_base API_BASE] [--api_key API_KEY] [--api_version API_VERSION]
-                 [--reasoning_effort REASONING_EFFORT] [--seed SEED] [--temperature TEMPERATURE] [--max_tokens MAX_TOKENS] [--max_steps MAX_STEPS]
+* **PVSG Lenient Scoring:**
+  ```bash
+  python score_parallel.py \
+    --pred_dir output/pvsg_val_benchmark_pure_react \
+    --gt_file "datasets/PVSG dataset.json" \
+    --judge_model_name "openai/meta/llama-3.3-70b-instruct"
+  ```
 
-options:
-  -h, --help            show this help message and exit
-  --video_path VIDEO_PATH
-                        YouTube URL or local path to video.
-  --user_query USER_QUERY
-                        Question/query towards this video.
-  --subtitle_path SUBTITLE_PATH
-                        Local path to subtitle file.
-  --output_dir OUTPUT_DIR
-                        Directory to write outputs (default: ./output/).
-  --verbose             Print agent step logs.
-  --model_name MODEL_NAME
-                        Model name.
-  --api_base API_BASE   API base.
-  --api_key API_KEY     API key.
-  --api_version API_VERSION
-                        API version.
-  --reasoning_effort REASONING_EFFORT
-                        Reasoning effort of the LLM.
-  --seed SEED           Seed.
-  --temperature TEMPERATURE
-                        Temperature.
-  --max_tokens MAX_TOKENS
-                        Max output tokens of the LLM.
-  --max_steps MAX_STEPS
-                        Max steps of the VideoSeek agent.
-```
+* **SVG2test Lenient Scoring:**
+  ```bash
+  python score_parallel.py \
+    --pred_dir output/svg2test_val_benchmark_pure_react/svg2test \
+    --gt_file "datasets/svg2test_gt.json" \
+    --dataset_name svg2test \
+    --judge_model_name "openai/meta/llama-3.3-70b-instruct"
+  ```
+  *(Pass `--no_resume` to force re-scoring videos that already have lenient results.)*
 
+---
 
-Run with a local video:
+### 4. View Evaluation Metrics & Results (`report_metrics.py`)
+Reads saved predictions and evaluation files **offline (zero API calls)** and prints macro-averaged Object & Relation Precision/Recall across tIoU thresholds (`0.1, 0.3, 0.5`) for both strict and lenient scoring, optionally saving a JSON report.
 
-```bash
-# Example from LVBench (qid: 3094)
-videoseek-cli \
-    --video_path ./wgBlACG927Y.mp4 \
-    --subtitle_path ./wgBlACG927Y.srt \
-    --user_query "What animal statue is under the Dong Men Ding Food Street sign?\n(A) Hawk\n(B) Panda\n(C) Tiger\n(D) Lion\nPlease directly answer with the best option's letter from the given choices directly (A, B, C, or D)." \
-    --verbose
-```
+* **Report Strict + Lenient Metrics (PVSG VidOR split example):**
+  ```bash
+  python report_metrics.py \
+    --pred_dir output/pvsg_val_benchmark_pure_react/vidor \
+    --gt_file "datasets/PVSG dataset.json" \
+    --dataset_name vidor \
+    --split val \
+    --output_json output/pvsg_val_benchmark_pure_react/metrics_report.json
+  ```
 
-Outputs are written under `output/<VIDEO_ID>_<timestamp>/`:
+* **Report Strict Metrics Only:**
+  Add `--strict_only` to inspect strict scores before running the lenient judge.
+  ```bash
+  python report_metrics.py \
+    --pred_dir output/pvsg_val_benchmark_pure_react/vidor \
+    --gt_file "datasets/PVSG dataset.json" \
+    --dataset_name vidor \
+    --split val \
+    --strict_only
+  ```
 
-- `prediction.json`
-- `trajectory.json`
+* **Report SVG2test Metrics:**
+  ```bash
+  python report_metrics.py \
+    --pred_dir output/svg2test_val_benchmark_pure_react/svg2test \
+    --gt_file "datasets/svg2test_gt.json" \
+    --dataset_name svg2test \
+    --split val
+  ```
 
-### EgoSchema Validation
+---
 
-Install the evaluation dependencies and run a small validation subset with NVIDIA NIM:
+### 5. Analyze Agent Trajectories & Tool Usage (`analyze_agent_trajectories.py`)
+Parses `trajectory.json` files offline to compute macro-averaged execution and temporal inspection diagnostics: total calls, per-tool counts & step shares (`overview`, `skim`, `focus`), mean `skim` span, union temporal `Coverage%`, `Redundancy%`, and inspection density (`Calls/Min`).
 
-```bash
-pip install -e '.[evaluation]'
-conda activate videoseek
-export NVIDIA_API_KEY=your_nvidia_api_key
-python evaluate_egoschema.py --num_samples 10 --model_name openai/meta/llama-3.2-11b-vision-instruct --api_base https://integrate.api.nvidia.com/v1 --api_key "$NVIDIA_API_KEY"
-```
+* **Overall Comparison Table Across Runs:**
+  ```bash
+  python analyze_agent_trajectories.py \
+    --pred_dirs \
+      output/pvsg_val_benchmark_pure_react \
+      output/pvsg_val_benchmark_entity_anchored \
+      output/svg2test_val_benchmark_pure_react \
+      output/svg2test_val_benchmark_pure_react_entity_anchored
+  ```
 
-The evaluator loads the validation questions from Hugging Face and downloads only the selected videos to `~/egoschema/videos` as needed. Each run writes prediction results, an accuracy summary, and one trajectory JSON per question under a timestamped directory in `output/egoschema_eval/`.
+* **Per-Split Breakdown (VidOR, Epic-Kitchens, Ego4D, VSPW, SA-V):**
+  ```bash
+  python analyze_agent_trajectories.py \
+    --by_split \
+    --pred_dirs \
+      output/pvsg_val_benchmark_pure_react \
+      output/pvsg_val_benchmark_entity_anchored \
+      output/svg2test_val_benchmark_pure_react \
+      output/svg2test_val_benchmark_pure_react_entity_anchored
+  ```
 
-## Citation
+---
 
-If you find our work useful, please consider citing:
+## Saved Output Structure
 
-```bibtex
-@article{lin2026videoseek,
-  title={VideoSeek: Long-Horizon Video Agent with Tool-Guided Seeking},
-  author={Lin, Jingyang and Wu, Jialian and Liu, Jiang and Sun, Ximeng and Wang, Ze and Yu, Xiaodong and Luo, Jiebo and Liu, Zicheng and Barsoum, Emad},
-  journal={arXiv preprint arXiv:2603.20185},
-  year={2026}
-}
-```
+Each evaluated video inside `output/<run_name>/<dataset>/<video_id>/` contains:
+
+* `trajectory.json` — full step-by-step ReAct reasoning trace (thoughts, tool calls, and observations)
+* `scenegraph.json` & `scenegraph_raw.json` — predicted objects and timestamped relations
+* `evaluation.json` — per-video strict (and lenient, once scored) precision & recall at tIoU `0.1 / 0.3 / 0.5`
+* `relation_diagnostics.json` — detailed breakdown of matched vs. missed/unmatched relations for error analysis
+
+---
+
+## Acknowledgement
+
+Built on top of the [VideoSeek](https://arxiv.org/abs/2603.20185) video agent architecture (Lin et al., 2026).
