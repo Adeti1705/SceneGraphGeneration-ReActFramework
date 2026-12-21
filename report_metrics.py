@@ -7,11 +7,11 @@ Metrics (per video and aggregated)
   matched one-to-one by a predicted relation whose subject label, predicate,
   and object label ALL match and whose temporal IoU >= t (maximum bipartite
   matching). Each prediction can be used at most once.
-- relation_recall : instance-level (predicate + timing only). Each GT relation
-  entry must be matched one-to-one by a predicted relation whose predicate
-  matches and whose temporal IoU >= t, without checking subject/object labels.
-  Because triplet_recall adds the subject/object label checks on top of
-  relation_recall, triplet_recall <= relation_recall always holds.
+- predicate_recall (pred_R) : instance-level (predicate + timing only). Each GT
+  relation entry must be matched one-to-one by a predicted relation whose
+  predicate matches and whose temporal IoU >= t, without checking subject/object
+  labels. Because triplet_recall adds the subject/object label checks on top of
+  predicate_recall, triplet_recall <= predicate_recall always holds.
 - object_accuracy : one-to-one matched predicted objects / total predicted
   objects (classification accuracy of the predictions).
 - object_recall   : one-to-one matched predicted objects / total GT objects.
@@ -306,7 +306,13 @@ def load_alignment(run_dir: Path):
 
 # ---------------------------------------------------------------- reporting
 
-def evaluate_run_dir(run_dir: Path, gt_record: dict, thresholds, strict_only: bool = False):
+def evaluate_run_dir(
+    run_dir: Path,
+    gt_record: dict,
+    thresholds,
+    strict_only: bool = False,
+    skip_attributes: bool = False,
+):
     pred_path = run_dir / "scenegraph_raw.json"
     pred_graph = json.loads(pred_path.read_text(encoding="utf-8"))
     pred_rels = _normalize_graph(pred_graph)
@@ -324,19 +330,20 @@ def evaluate_run_dir(run_dir: Path, gt_record: dict, thresholds, strict_only: bo
         label_match = _make_label_matcher(align)
         predicate_match = _make_predicate_matcher(align)
         obj = object_metrics(pred_objects, gt_objects, align)
-        attr = attribute_recall(pred_graph, gt_record, align)
+        attr = None if skip_attributes else attribute_recall(pred_graph, gt_record, align)
         for threshold in thresholds:
             trip_matched, trip_total = triplet_recall(pred_rels, gt_rels, threshold, label_match)
-            rel_matched = relation_recall(pred_rels, gt_rels, threshold, predicate_match)
+            pred_matched = relation_recall(pred_rels, gt_rels, threshold, predicate_match)
+            pred_rec = pred_matched / len(gt_rels) if gt_rels else 0.0
             rows.append({
                 "criterion": mode,
                 "tiou": threshold,
                 "triplet_matched": trip_matched,
                 "triplet_total": trip_total,
                 "triplet_recall": trip_matched / trip_total if trip_total else 0.0,
-                "relation_matched": rel_matched,
-                "relation_total": len(gt_rels),
-                "relation_recall": rel_matched / len(gt_rels) if gt_rels else 0.0,
+                "predicate_matched": pred_matched,
+                "predicate_total": len(gt_rels),
+                "predicate_recall": pred_rec,
                 "object_accuracy": obj["accuracy"],
                 "object_recall": obj["recall"],
                 "attribute_recall": attr,
@@ -353,7 +360,7 @@ def evaluate_run_dir(run_dir: Path, gt_record: dict, thresholds, strict_only: bo
 
 def print_table(rows, title):
     print(f"\n{title}")
-    header = f"{'criterion':<10} {'tIoU':>5} {'triplet_R':>10} {'relation_R':>11} {'obj_acc':>8} {'obj_rec':>8} {'attr_R':>7}"
+    header = f"{'criterion':<10} {'tIoU':>5} {'triplet_R':>10} {'pred_R':>11} {'obj_acc':>8} {'obj_rec':>8} {'attr_R':>7}"
     print(header)
     print("-" * len(header))
     for row in rows:
@@ -361,7 +368,7 @@ def print_table(rows, title):
         print(
             f"{row['criterion']:<10} {row['tiou']:>5.1f} "
             f"{row['triplet_matched']:>4}/{row['triplet_total']:<3}{row['triplet_recall'] * 100:5.1f}% "
-            f"{row['relation_matched']:>4}/{row['relation_total']:<3}{row['relation_recall'] * 100:5.1f}% "
+            f"{row['predicate_matched']:>4}/{row['predicate_total']:<3}{row['predicate_recall'] * 100:5.1f}% "
             f"{row['object_accuracy'] * 100:7.1f}% {row['object_recall'] * 100:7.1f}% {attr:>7}"
         )
 
@@ -402,6 +409,11 @@ def main():
     if not candidate_dirs:
         candidate_dirs = sorted({p.parent for p in pred_dir.rglob("scenegraph_raw.json")})
 
+    skip_attributes = (
+        str(args.dataset_name or "").lower() == "svg2test"
+        or "svg2" in str(gt_path).lower()
+    )
+
     for run_dir in candidate_dirs:
         video_id = run_dir.name
         if split_filter_ids is not None and video_id not in split_filter_ids:
@@ -410,7 +422,13 @@ def main():
         if gt_record is None:
             print(f"Skipping {video_id}: no ground-truth record")
             continue
-        rows, meta = evaluate_run_dir(run_dir, gt_record, thresholds, strict_only=args.strict_only)
+        rows, meta = evaluate_run_dir(
+            run_dir,
+            gt_record,
+            thresholds,
+            strict_only=args.strict_only,
+            skip_attributes=skip_attributes,
+        )
         all_results[video_id] = {"meta": meta, "rows": rows}
         note = ""
         if not args.strict_only and not meta["lenient_available"]:
@@ -444,7 +462,7 @@ def main():
             "tiou": tiou,
             "videos": len(rows),
             "triplet_recall": mean("triplet_recall"),
-            "relation_recall": mean("relation_recall"),
+            "predicate_recall": mean("predicate_recall"),
             "object_accuracy": mean("object_accuracy"),
             "object_recall": mean("object_recall"),
             "attribute_recall": mean("attribute_recall"),
@@ -453,14 +471,14 @@ def main():
     def fmt(value):
         return "n/a" if value is None else f"{value * 100:6.1f}%"
 
-    print_table_style = f"{'criterion':<10} {'tIoU':>5} {'videos':>6} {'triplet_R':>10} {'relation_R':>11} {'obj_acc':>8} {'obj_rec':>8} {'attr_R':>7}"
+    print_table_style = f"{'criterion':<10} {'tIoU':>5} {'videos':>6} {'triplet_R':>10} {'pred_R':>11} {'obj_acc':>8} {'obj_rec':>8} {'attr_R':>7}"
     print(f"\n=== AGGREGATE (macro-average over videos) ===")
     print(print_table_style)
     print("-" * len(print_table_style))
     for row in agg_rows:
         print(
             f"{row['criterion']:<10} {row['tiou']:>5.1f} {row['videos']:>6} "
-            f"{fmt(row['triplet_recall']):>10} {fmt(row['relation_recall']):>11} "
+            f"{fmt(row['triplet_recall']):>10} {fmt(row['predicate_recall']):>11} "
             f"{fmt(row['object_accuracy']):>8} {fmt(row['object_recall']):>8} {fmt(row['attribute_recall']):>7}"
         )
 

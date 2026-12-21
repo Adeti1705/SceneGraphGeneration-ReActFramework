@@ -967,8 +967,23 @@ def main():
         with taxonomy_path.open("r", encoding="utf-8") as f:
             taxonomy_data = json.load(f)
 
-    object_categories = taxonomy_data.get("objects", {}) if taxonomy_data else {}
-    predicates = taxonomy_data.get("relations", []) if taxonomy_data else []
+    # Only pass reference vocabulary for closed-taxonomy datasets (e.g. PVSG {'thing': ..., 'stuff': ...}).
+    # For open-vocabulary test sets like SVG2test, do NOT leak test-set labels into prompts.
+    raw_objects_vocab = taxonomy_data.get("objects", {}) if taxonomy_data else {}
+    is_open_vocab_test = (
+        not args.taxonomy_file
+        and (
+            str(args.dataset_name or "").lower() == "svg2test"
+            or (isinstance(taxonomy_data, dict) and str(taxonomy_data.get("dataset_name", "")).lower() == "svg2test")
+            or (isinstance(raw_objects_vocab, dict) and "thing" not in raw_objects_vocab and "stuff" not in raw_objects_vocab)
+        )
+    )
+    if is_open_vocab_test:
+        object_categories = {}
+        predicates = []
+    else:
+        object_categories = raw_objects_vocab
+        predicates = taxonomy_data.get("relations", []) if taxonomy_data else []
 
     judge_model_name = args.judge_model_name or args.model_name
     judge_api_base = resolve_judge_api_base(judge_model_name, args.judge_api_base, args.api_base)

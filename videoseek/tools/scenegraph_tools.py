@@ -45,14 +45,40 @@ def _sample_indices(vr, start_time: float, end_time: float, num_frames: int):
     return np.linspace(start_idx, end_idx, num=max(1, num_frames), dtype=int)
 
 
+def _flatten_object_categories(object_categories) -> list[str]:
+    """Extract a flat list of object category names from a taxonomy dict or list.
+    Only reads standard {'thing': [...], 'stuff': [...]} dicts or plain lists,
+    avoiding numeric-index dicts (e.g. test-set label maps)."""
+    if isinstance(object_categories, dict):
+        if "thing" in object_categories or "stuff" in object_categories:
+            return list(object_categories.get("thing", [])) + list(object_categories.get("stuff", []))
+        return []
+    if isinstance(object_categories, (list, tuple)):
+        return [str(x) for x in object_categories]
+    return []
+
+
 def _ontology_guidance(config: dict) -> str:
     categories = config.get("scenegraph_object_categories", {})
     predicates = config.get("scenegraph_predicates", [])
-    return (
-        f"PVSG object categories for reference (grouped by is_thing): {json.dumps(categories)}\n"
-        f"PVSG predicates for reference: {json.dumps(predicates)}\n"
-        "These vocabularies are references, not constraints on raw observations. Use concise, visually grounded open-vocabulary labels; do not force an inexact taxonomy label. Treat subtitles as context, never as visual evidence."
-    )
+    flat_cats = _flatten_object_categories(categories)
+    lines = []
+    if flat_cats:
+        lines.append(f"Reference object categories: {json.dumps(categories)}")
+    if predicates:
+        lines.append(f"Reference predicates: {json.dumps(predicates)}")
+    if lines:
+        lines.append(
+            "These vocabularies are references, not constraints on raw observations. "
+            "Use concise, visually grounded open-vocabulary labels; do not force an inexact label. "
+            "Treat subtitles as context, never as visual evidence."
+        )
+    else:
+        lines.append(
+            "Use concise, visually grounded open-vocabulary labels. "
+            "Treat subtitles as context, never as visual evidence."
+        )
+    return "\n".join(lines)
 
 def _format_visual_content(frames: list, timestamps: list, prompt_text: str, config: dict) -> list:
     """Formats visual prompt content, choosing between a single contact sheet (for single-image
@@ -445,7 +471,7 @@ def repair_and_parse_scenegraph_json(res_str: str) -> dict:
     if objects:
         return {"objects": objects, "relations_seconds": relations}
 
-    raise ValueError(f"Could not parse valid scene graph JSON from model response: {res_str[:500]}")
+    raise ValueError(f"Could not parse valid scene graph JSON from model response: {res_str}")
 
 
 def _merge_close_spans(spans, max_gap_seconds=1.5):
@@ -707,18 +733,33 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
     if not overview_text or not isinstance(overview_text, str) or len(overview_text.strip()) < 20:
         return []
 
-    cat_list = list(object_categories.keys()) if isinstance(object_categories, dict) else list(object_categories)
+    cat_list = _flatten_object_categories(object_categories)
+    if cat_list:
+        naming_rule = (
+            "2. Use the closest category from the provided reference list; "
+            "if none fits cleanly, use a short, visually grounded plain lowercase name. "
+            "Never output placeholder strings like '...' or 'object_name'.\n"
+        )
+        vocab_section = f"Reference categories:\n{json.dumps(cat_list)}\n\n"
+    else:
+        naming_rule = (
+            "2. Use short, visually grounded plain lowercase category names "
+            "(e.g. 'person', 'dog', 'table', 'cup', 'floor'). "
+            "Never output placeholder strings like '...' or 'object_name'.\n"
+        )
+        vocab_section = ""
+
     clean_prompt = [
         {
             "role": "system",
             "content": (
                 "You are an object catalog extractor for video scene graphs. "
-                "CRITICAL: Output ONLY a single raw JSON object using real category names from the provided taxonomy: {\"objects\": [{\"object_id\": 1, \"category\": \"adult\", \"desc\": \"dancing man in white shirt\"}]}. "
+                "CRITICAL: Output ONLY a single raw JSON object using real category names: {\"objects\": [{\"object_id\": 1, \"category\": \"person\", \"desc\": \"person in white shirt\"}]}. "
                 "Rules:\n"
                 "1. Extract all salient foreground actors (humans, animals), props (objects, tools, food, toys), and primary contact surfaces (floor, ground, table, chair, bed, countertop).\n"
-                "2. Map each object category to the closest standard PVSG category (e.g. 'adult', 'child', 'table', 'box', 'floor', 'ground', 'chair', 'cup', 'knife'). Never output placeholder strings like '...'.\n"
+                f"{naming_rule}"
                 "3. Assign unique sequential integer object_ids starting from 1.\n"
-                "4. Differentiate distinct individuals of the same category (e.g. Adult 1, Adult 2) with a concise visual description in 'desc'.\n"
+                "4. Differentiate distinct individuals of the same category (e.g. Person 1, Person 2) with a concise visual description in 'desc'.\n"
                 "5. Exclude distant architectural clutter (distant walls, ceilings, faraway windows) unless actively contacted.\n"
                 "6. Output ONLY the JSON object, starting immediately with '{'."
             ),
@@ -726,7 +767,7 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
         {
             "role": "user",
             "content": (
-                f"Valid PVSG categories for reference:\n{json.dumps(cat_list)}\n\n"
+                f"{vocab_section}"
                 f"Video Overview Observation:\n{overview_text[:3500]}\n\n"
                 "Extract the canonical object inventory JSON."
             ),
@@ -787,13 +828,9 @@ def update_anchored_catalog_from_observation(
     if not observation_text or not existing_catalog or len(observation_text.strip()) < 30:
         return existing_catalog
 
-    obs_lower = observation_text.lower()
-    trigger_words = ["newly appearing", "new object", "appears at", "holding a new", "picks up", "takes out"]
-    if not any(w in obs_lower for w in trigger_words):
-        return existing_catalog
-
-    cat_list = list(object_categories.keys()) if isinstance(object_categories, dict) else list(object_categories)
+    cat_list = _flatten_object_categories(object_categories)
     next_id = max((o["object_id"] for o in existing_catalog), default=0) + 1
+    ref_cat_line = f"Reference Categories: {json.dumps(cat_list)}\n" if cat_list else ""
 
     clean_prompt = [
         {
@@ -801,7 +838,7 @@ def update_anchored_catalog_from_observation(
             "content": (
                 "You are an object catalog update extractor. "
                 "Check if any NEW prop or actor was introduced in this observation that is NOT in the existing catalog. "
-                "Output ONLY a single raw JSON object: {\"new_objects\": [{\"category\": \"...\", \"desc\": \"...\"}]}. "
+                "Output ONLY a single raw JSON object: {\"new_objects\": [{\"category\": \"cup\", \"desc\": \"blue mug on table\"}]}. "
                 "If no new objects appear, output {\"new_objects\": []}."
             ),
         },
@@ -809,7 +846,7 @@ def update_anchored_catalog_from_observation(
             "role": "user",
             "content": (
                 f"Existing Catalog: {json.dumps([o['category'] for o in existing_catalog])}\n"
-                f"Valid Categories: {json.dumps(cat_list)}\n\n"
+                f"{ref_cat_line}\n"
                 f"Observation:\n{observation_text[:2000]}"
             ),
         },
@@ -916,6 +953,14 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
             "   - SUPPORT ATTRIBUTION: a support relation `on` connects an object to the surface it physically rests upon."
         )
 
+    flat_cats = _flatten_object_categories(object_categories)
+    vocab_lines = []
+    if flat_cats:
+        vocab_lines.append(f"Reference object categories (for reference only): {json.dumps(object_categories)}")
+    if predicates:
+        vocab_lines.append(f"Reference predicates (for reference only): {json.dumps(predicates)}")
+    vocab_block = ("\n".join(vocab_lines) + "\n\n") if vocab_lines else "\n"
+
     clean_prompt = [
         {
             "role": "system",
@@ -930,8 +975,7 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
             "content": (
                 "CRITICAL REQUIREMENT: Output MUST be a single raw JSON object starting immediately with the '{' character on line 1. Do NOT write any thinking process, analysis, conversational preamble, or markdown bullet points.\n\n"
                 f"Video ID: {video_id}\nVideo metadata: {json.dumps(meta)}\n"
-                f"PVSG object categories for reference only: {json.dumps(object_categories)}\n"
-                f"PVSG predicates for reference only: {json.dumps(predicates)}\n\n"
+                f"{vocab_block}"
                 f"Observed Video Evidence and Triplets:\n{observations_summary}\n\n"
                 "Construct one comprehensive scene graph. Preserve stable object identities and represent discontinuous intervals as separate spans.\n"
                 f"{objects_directive}\n\n"
@@ -943,8 +987,8 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
                 "   - When consecutive observation intervals report the same relation with only a small gap between them (e.g. one interval ends at 20.2s and the next starts at 20.3s), treat it as ONE continuous span, not separate spans.\n"
                 "   - For transient actions, tightly bound start/end to the specific observed timestamps where the action occurs.\n"
                 "   - PREDICATE FORMAT: write predicates as plain lowercase words separated by single spaces, never with underscores or hyphens.\n\n"
-                "Return one JSON object following this exact structure:\n"
-                "{\"objects\": [{\"object_id\": 1, \"category\": \"object_name\"}], \"relations_seconds\": [[subject_id, object_id, \"predicate\", [[start_sec, end_sec]]]]}\n"
+                "Return one JSON object following this exact structure (replace example values with observed entities and interactions):\n"
+                "{\"objects\": [{\"object_id\": 1, \"category\": \"person\"}, {\"object_id\": 2, \"category\": \"cup\"}], \"relations_seconds\": [[1, 2, \"holding\", [[1.5, 4.0]]]]}\n"
                 "Every relationship observed in the evidence above must be included in relations_seconds using their object_ids or category names; do not return an empty relations_seconds list when relationships were observed.\n"
                 "Return ONLY the valid JSON object without markdown formatting or introductory text."
             )
@@ -974,7 +1018,47 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
     )
 
     res_str = get_message_content(response)
-    graph = repair_and_parse_scenegraph_json(res_str)
+    try:
+        graph = repair_and_parse_scenegraph_json(res_str)
+    except ValueError:
+        # Retry once with an explicit JSON-only correction prompt
+        retry_prompt = clean_prompt + [
+            {"role": "assistant", "content": res_str[:2000]},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous response was not valid JSON. "
+                    "Output ONLY a single raw JSON object starting with '{' and ending with '}' "
+                    "containing 'objects' and 'relations_seconds'. No prose or markdown."
+                ),
+            },
+        ]
+        retry_response = call_llm_api(
+            messages=retry_prompt,
+            model_name=config["model_name"],
+            api_base=config["api_base"],
+            api_key=config["api_key"],
+            api_version=config.get("api_version"),
+            max_tokens=answer_max_tokens,
+            reasoning_effort=config.get("reasoning_effort"),
+            seed=config.get("seed", 42),
+            temperature=0.0,
+            return_json=True,
+        )
+        res_str = get_message_content(retry_response)
+        graph = repair_and_parse_scenegraph_json(res_str)
+
+    # Reject placeholder object categories (e.g. "object_name")
+    _placeholders = {"object_name", "category", "placeholder", "..."}
+    if isinstance(graph.get("objects"), list):
+        filtered_objs = [
+            o for o in graph["objects"]
+            if not (isinstance(o, dict) and str(o.get("category", o.get("label", ""))).strip().lower() in _placeholders)
+        ]
+        if filtered_objs:
+            graph["objects"] = filtered_objs
+        elif graph["objects"]:
+            raise ValueError(f"Scene graph answer contained only placeholder object categories: {res_str}")
 
     if anchored_objects:
         id_to_anchored = {o["object_id"]: o for o in anchored_objects}
