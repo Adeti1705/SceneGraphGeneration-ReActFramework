@@ -120,6 +120,98 @@ def encode_frame_contact_sheet(frames, timestamps) -> str:
     return base64.b64encode(output.getvalue()).decode("utf-8")
 
 
+import atexit
+import threading
+from types import SimpleNamespace
+
+_AGY_BACKEND = None
+_AGY_LOCK = threading.Lock()
+
+
+def _get_agy_backend():
+    global _AGY_BACKEND
+    if _AGY_BACKEND is not None and _AGY_BACKEND.ready:
+        return _AGY_BACKEND
+    with _AGY_LOCK:
+        if _AGY_BACKEND is not None and _AGY_BACKEND.ready:
+            return _AGY_BACKEND
+        import sys
+        from pathlib import Path
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from cli_backend import AgyBackend
+        backend = AgyBackend(transport="acp")
+        if not backend.start():
+            raise RuntimeError(f"Failed to start AgyBackend: {backend.last_error}")
+        _AGY_BACKEND = backend
+        atexit.register(backend.shutdown)
+        return _AGY_BACKEND
+
+
+def _call_agy_backend(model_name: str, messages: list, return_json: bool = False):
+    slug = model_name[len("agy/"):].strip()
+    system_parts = []
+    convo_parts = []
+    images = []
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "user")).strip().lower()
+        content = msg.get("content", "")
+        text_chunks = []
+        if isinstance(content, str):
+            text_chunks.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
+                    text_chunks.append(str(item.get("text", "")))
+                elif item.get("type") == "image_url":
+                    url = str((item.get("image_url") or {}).get("url", ""))
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64 = url.split(";base64,", 1)
+                        mime = header[5:] or "image/jpeg"
+                        images.append({"data": b64, "mimeType": mime})
+        joined = "\n".join(c for c in text_chunks if c).strip()
+        if not joined:
+            continue
+        if role == "system":
+            system_parts.append(joined)
+        else:
+            convo_parts.append((role, joined))
+
+    system_text = "\n\n".join(system_parts) if system_parts else None
+    if len(convo_parts) == 1 and convo_parts[0][0] == "user":
+        prompt_text = convo_parts[0][1]
+    else:
+        prompt_text = "\n\n".join(f"[{r.upper()}]:\n{t}" for r, t in convo_parts)
+    if return_json and "json" not in prompt_text.lower():
+        prompt_text += "\n\nRespond with valid raw JSON only."
+
+    backend = _get_agy_backend()
+    res = backend.generate(
+        prompt=prompt_text,
+        model_id=slug,
+        system_instruction=system_text,
+        images=images or None,
+        timeout_secs=300,
+    )
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=res.get("text", ""),
+                    tool_calls=None,
+                )
+            )
+        ],
+        usage=res.get("usage", {}),
+    )
+
+
 @retry_with_exponential_backoff
 def call_llm_api(
     model_name: str,
@@ -135,6 +227,8 @@ def call_llm_api(
     tool_choice: str = None,
     return_json: bool = False,
 ) -> dict:
+    if str(model_name or "").strip().lower().startswith("agy/"):
+        return _call_agy_backend(model_name.strip(), messages, return_json=return_json)
     if not api_key:
         api_key = (
             os.environ.get("NVIDIA_NIM_API")
