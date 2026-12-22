@@ -1,4 +1,4 @@
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from .action import Action
 from .observation import Observation
 
@@ -6,19 +6,30 @@ from .observation import Observation
 class TrajectoryStep:
     """A single step in the agent trajectory."""
 
-    def __init__(self, step_id: int, thought: str, action: Action, observation: Observation):
+    def __init__(
+        self,
+        step_id: int,
+        thought: str,
+        action: Action,
+        observation: Observation,
+        extra: Optional[Dict[str, Any]] = None,
+    ):
         self.step_id = step_id
         self.thought = thought
         self.action = action
         self.observation = observation
+        self.extra = extra
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "step_id": self.step_id,
             "thought": self.thought,
             "action": self.action.to_dict(),
             "observation": str(self.observation),
         }
+        if isinstance(self.extra, dict):
+            data.update(self.extra)
+        return data
 
 
 class Trajectory:

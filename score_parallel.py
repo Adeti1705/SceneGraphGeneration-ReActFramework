@@ -51,7 +51,7 @@ def parse_args():
     )
     p.add_argument(
         "--judge_model_name",
-        default="openai/meta/muse-glimmer-30b",
+        default="openai/meta/llama-3.3-70b-instruct",
         help="Judge model name for pairwise semantic matching.",
     )
     p.add_argument(
@@ -277,6 +277,7 @@ def score_single_video_job(job_args):
         gt_record,
         tiou_thresholds=tiou_thresholds,
         semantic_alignment=semantic_alignment,
+        judge_model_name=args_dict.get("judge_model_name") if semantic_alignment is not None else None,
     )
     eval_file.write_text(
         json.dumps(evaluation, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -419,23 +420,34 @@ def main():
     elapsed = time.time() - t0
     merge_worker_caches(output_dir, len(api_keys))
 
-    # Summary table
+    # Summary table (crashed/failed videos count as 0.0, matching report_metrics.py)
     successful = [r for r in results if r.get("evaluation")]
-    n = len(successful)
+    n_ok = len(successful)
+    total = len(targets)
     tiou_thresholds = [float(x.strip()) for x in args.tiou_thresholds.split(",") if x.strip()]
 
     print("\n========================================================")
-    print(f"BENCHMARK SCORING COMPLETED ({n}/{len(targets)} in {elapsed/60:.1f}m)")
+    print(f"BENCHMARK SCORING COMPLETED ({n_ok}/{total} succeeded in {elapsed/60:.1f}m; crashed=0.0)")
     print("========================================================")
 
-    if n > 0:
-        strict_obj_p = sum(r["evaluation"].get("object_strict", {}).get("precision", 0.0) for r in successful) / n * 100
-        strict_obj_r = sum(r["evaluation"].get("object_strict", {}).get("recall", 0.0) for r in successful) / n * 100
-        lenient_obj_p = sum(r["evaluation"].get("object_lenient", {}).get("precision", 0.0) for r in successful) / n * 100
-        lenient_obj_r = sum(r["evaluation"].get("object_lenient", {}).get("recall", 0.0) for r in successful) / n * 100
+    def _fmt_pct(val):
+        return "n/a" if val is None else f"{val * 100:.2f}%"
 
-        print(f"Object Strict : Prec = {strict_obj_p:.2f}% | Rec = {strict_obj_r:.2f}%")
-        print(f"Object Lenient: Prec = {lenient_obj_p:.2f}% | Rec = {lenient_obj_r:.2f}%")
+    if total > 0:
+        strict_obj_p = sum(r["evaluation"].get("object_strict", {}).get("precision", 0.0) for r in successful) / total
+        strict_obj_r = sum(r["evaluation"].get("object_strict", {}).get("recall", 0.0) for r in successful) / total
+        has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
+        lenient_obj_p = (
+            sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
+            if has_lenient_obj else None
+        )
+        lenient_obj_r = (
+            sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
+            if has_lenient_obj else None
+        )
+
+        print(f"Object Strict : Prec = {_fmt_pct(strict_obj_p)} | Rec = {_fmt_pct(strict_obj_r)}")
+        print(f"Object Lenient: Prec = {_fmt_pct(lenient_obj_p)} | Rec = {_fmt_pct(lenient_obj_r)}")
         print("-" * 56)
 
         relations_strict = {}
@@ -443,29 +455,35 @@ def main():
 
         for t in tiou_thresholds:
             t_str = f"{t:.1f}"
-            s_p = sum(((r["evaluation"].get(t) or r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("precision", 0.0)) for r in successful) / n * 100
-            s_r = sum(((r["evaluation"].get(t) or r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("recall", 0.0)) for r in successful) / n * 100
-            
-            l_p = sum((((r["evaluation"].get("lenient") or {}).get(t) or (r["evaluation"].get("lenient") or {}).get(t_str) or (r["evaluation"].get("lenient") or {}).get(str(t)) or {}).get("precision", 0.0)) for r in successful) / n * 100
-            l_r = sum((((r["evaluation"].get("lenient") or {}).get(t) or (r["evaluation"].get("lenient") or {}).get(t_str) or (r["evaluation"].get("lenient") or {}).get(str(t)) or {}).get("recall", 0.0)) for r in successful) / n * 100
-            
-            relations_strict[t_str] = {"precision": s_p / 100, "recall": s_r / 100}
-            relations_lenient[t_str] = {"precision": l_p / 100, "recall": l_r / 100}
+            s_p = sum(((r["evaluation"].get(t) or r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("precision", 0.0)) for r in successful) / total
+            s_r = sum(((r["evaluation"].get(t) or r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("recall", 0.0)) for r in successful) / total
 
-            print(f"tIoU >= {t_str} Strict : Prec = {s_p:.2f}% | Rec = {s_r:.2f}%")
-            print(f"tIoU >= {t_str} Lenient: Prec = {l_p:.2f}% | Rec = {l_r:.2f}%")
+            valid_l = [
+                ((r["evaluation"].get("lenient") or {}).get(t) or (r["evaluation"].get("lenient") or {}).get(t_str) or (r["evaluation"].get("lenient") or {}).get(str(t)))
+                for r in successful
+            ]
+            valid_l = [e for e in valid_l if isinstance(e, dict)]
+            l_p = (sum(e.get("precision", 0.0) for e in valid_l) / total) if valid_l else None
+            l_r = (sum(e.get("recall", 0.0) for e in valid_l) / total) if valid_l else None
+
+            relations_strict[t_str] = {"precision": s_p, "recall": s_r}
+            relations_lenient[t_str] = {"precision": l_p, "recall": l_r}
+
+            print(f"tIoU >= {t_str} Strict : Prec = {_fmt_pct(s_p)} | Rec = {_fmt_pct(s_r)}")
+            print(f"tIoU >= {t_str} Lenient: Prec = {_fmt_pct(l_p)} | Rec = {_fmt_pct(l_r)}")
             print("-" * 56)
 
         summary_file = output_dir / "batch_summary.json"
         summary_file.write_text(
             json.dumps(
                 {
-                    "total_videos": len(targets),
-                    "successful_evaluations": n,
+                    "total_videos": total,
+                    "successful_evaluations": n_ok,
+                    "crashed_videos": total - n_ok,
                     "judge_model": args.judge_model_name,
                     "elapsed_seconds": elapsed,
-                    "object_strict": {"precision": strict_obj_p / 100, "recall": strict_obj_r / 100},
-                    "object_lenient": {"precision": lenient_obj_p / 100, "recall": lenient_obj_r / 100},
+                    "object_strict": {"precision": strict_obj_p, "recall": strict_obj_r},
+                    "object_lenient": {"precision": lenient_obj_p, "recall": lenient_obj_r},
                     "relations_strict": relations_strict,
                     "relations_lenient": relations_lenient,
                 },

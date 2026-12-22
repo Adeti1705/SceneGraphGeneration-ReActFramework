@@ -14,6 +14,16 @@ import sys
 import time
 
 
+from videoseek.interpretability_log import (
+    JUDGE_PROMPT_VERSION,
+    append_log_errors,
+    build_run_info,
+    iso_now,
+    safe_write_json,
+    sanitize_config_for_log,
+)
+from videoseek.tools.scenegraph_tools import _flatten_object_categories
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Parallel Multi-Key Benchmark Runner for PVSG Validation Splits"
@@ -51,7 +61,7 @@ def parse_args():
     )
     p.add_argument(
         "--judge_model_name",
-        default="openai/meta/muse-glimmer-30b",
+        default="openai/meta/llama-3.3-70b-instruct",
         help="Semantic judge model.",
     )
     p.add_argument(
@@ -113,6 +123,12 @@ def parse_args():
         "--entity_anchored",
         action="store_true",
         help="Enable entity-anchored grounding (Hypothesis 1).",
+    )
+    p.add_argument(
+        "--vocab_mode",
+        default=None,
+        choices=["none", "reference", "closed"],
+        help="Vocabulary mode: 'none' (open-vocab), 'reference' (soft reference), or 'closed'. Defaults to 'none' on svg2test and 'reference' on PVSG.",
     )
     p.add_argument(
         "--verbose",
@@ -240,6 +256,8 @@ def run_video_job(job_args):
         cmd.append("--pure_react")
     if args_dict.get("entity_anchored"):
         cmd.append("--entity_anchored")
+    if args_dict.get("vocab_mode"):
+        cmd.extend(["--vocab_mode", args_dict["vocab_mode"]])
     if args_dict.get("verbose"):
         cmd.append("--verbose")
 
@@ -316,36 +334,41 @@ def run_video_job(job_args):
 
 
 def aggregate_dataset_metrics(results: list, tiou_thresholds: list) -> dict:
+    total = len(results)
     successful = [r for r in results if r.get("evaluation")]
-    if not successful:
-        return {"count": 0}
-    n = len(successful)
+    if total == 0:
+        return {"count": 0, "successful_count": 0, "crashed_count": 0}
+    has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
     res = {
-        "count": n,
+        "count": total,
+        "successful_count": len(successful),
+        "crashed_count": total - len(successful),
         "object_strict": {
             "precision": sum(
                 r["evaluation"].get("object_strict", {}).get("precision", 0.0)
                 for r in successful
             )
-            / n,
+            / total,
             "recall": sum(
                 r["evaluation"].get("object_strict", {}).get("recall", 0.0)
                 for r in successful
             )
-            / n,
+            / total,
         },
         "relations_strict": {},
         "object_lenient": {
-            "precision": sum(
-                r["evaluation"].get("object_lenient", {}).get("precision", 0.0)
-                for r in successful
-            )
-            / n,
-            "recall": sum(
-                r["evaluation"].get("object_lenient", {}).get("recall", 0.0)
-                for r in successful
-            )
-            / n,
+            "precision": (
+                sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict))
+                / total
+                if has_lenient_obj
+                else None
+            ),
+            "recall": (
+                sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict))
+                / total
+                if has_lenient_obj
+                else None
+            ),
         },
         "relations_lenient": {},
     }
@@ -356,32 +379,29 @@ def aggregate_dataset_metrics(results: list, tiou_thresholds: list) -> dict:
                 (r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("precision", 0.0)
                 for r in successful
             )
-            / n,
+            / total,
             "recall": sum(
                 (r["evaluation"].get(t_str) or r["evaluation"].get(str(t)) or {}).get("recall", 0.0)
                 for r in successful
             )
-            / n,
+            / total,
         }
+        lenient_entries = [
+            ((r["evaluation"].get("lenient") or {}).get(t_str) or (r["evaluation"].get("lenient") or {}).get(str(t)))
+            for r in successful
+        ]
+        valid_lenient = [e for e in lenient_entries if isinstance(e, dict)]
         res["relations_lenient"][t_str] = {
-            "precision": sum(
-                (
-                    (r["evaluation"].get("lenient") or {}).get(t_str)
-                    or (r["evaluation"].get("lenient") or {}).get(str(t))
-                    or {}
-                ).get("precision", 0.0)
-                for r in successful
-            )
-            / n,
-            "recall": sum(
-                (
-                    (r["evaluation"].get("lenient") or {}).get(t_str)
-                    or (r["evaluation"].get("lenient") or {}).get(str(t))
-                    or {}
-                ).get("recall", 0.0)
-                for r in successful
-            )
-            / n,
+            "precision": (
+                sum(e.get("precision", 0.0) for e in valid_lenient) / total
+                if valid_lenient
+                else None
+            ),
+            "recall": (
+                sum(e.get("recall", 0.0) for e in valid_lenient) / total
+                if valid_lenient
+                else None
+            ),
         }
     return res
 
@@ -459,6 +479,68 @@ def main():
             job_index += 1
 
     t_start = time.time()
+    created_at = iso_now()
+    agent_mode = (
+        "entity_anchored"
+        if args.entity_anchored
+        else ("pure_react" if args.pure_react else "controlled")
+    )
+    dataset_label = "svg2test" if target_datasets == ["svg2test"] else "pvsg"
+    raw_vocab_objs = gt_data.get("objects", {})
+    has_closed_tax = isinstance(raw_vocab_objs, dict) and ("thing" in raw_vocab_objs or "stuff" in raw_vocab_objs)
+    resolved_vocab_mode = args.vocab_mode or ("none" if (dataset_label == "svg2test" or not has_closed_tax) else "reference")
+    if resolved_vocab_mode != "none" and (dataset_label == "svg2test" or not has_closed_tax):
+        raise ValueError(
+            f"--vocab_mode={resolved_vocab_mode!r} cannot use test-set labels from {gt_path.name}. "
+            "Use --vocab_mode none for open-vocabulary benchmarks like svg2test."
+        )
+    vocab_objs = [] if resolved_vocab_mode == "none" else _flatten_object_categories(raw_vocab_objs)
+    vocab_preds = [] if resolved_vocab_mode == "none" else list(gt_data.get("relations", []) or [])
+    all_video_ids = [vpath.stem for _, vids in video_plan.items() for _, vpath in vids]
+    run_settings = {
+        "max_steps": args.max_steps,
+        "scenegraph_focus_max_seconds": 4.0,
+        "frame_sampling_factor": 1,
+        "tiou_thresholds": args.tiou_thresholds,
+        "lenient_semantic": bool(args.lenient_semantic),
+        "pure_react": bool(args.pure_react),
+        "entity_anchored": bool(args.entity_anchored),
+        "vocab_mode": resolved_vocab_mode,
+        "log_reply_triplets": True,
+        "num_workers": num_workers,
+        "limit_per_dataset": args.limit_per_dataset,
+    }
+    initial_counts = {
+        "videos_total": total_all_videos,
+        "answered": 0,
+        "forced_answer": 0,
+        "crashed": 0,
+        "skipped": 0,
+    }
+    run_log_errors = []
+    run_info = build_run_info(
+        run_name=output_dir.name,
+        created_at=created_at,
+        finished_at=None,
+        agent_mode=agent_mode,
+        dataset=dataset_label,
+        split=args.split,
+        video_ids=all_video_ids,
+        model_name=args.model_name,
+        api_base=args.api_base,
+        judge_model_name=args.judge_model_name,
+        judge_api_base=args.judge_api_base,
+        lenient_enabled=bool(args.lenient_semantic),
+        vocab_objects=vocab_objs,
+        vocab_predicates=vocab_preds,
+        settings=run_settings,
+        counts=initial_counts,
+        vocab_mode=resolved_vocab_mode,
+    )
+    safe_write_json(output_dir / "run_info.json", run_info, log_errors=run_log_errors)
+    safe_write_json(output_dir / "config_used.json", sanitize_config_for_log({**vars(args), **run_settings}), log_errors=run_log_errors)
+    append_log_errors(output_dir, run_log_errors)
+
     results = []
     print(f"\n========================================")
     print(f"LAUNCHING PARALLEL PVSG BENCHMARK")
@@ -476,6 +558,43 @@ def main():
             results.append(res)
 
     total_elapsed = time.time() - t_start
+    # Update run_info.json with final counts and finished_at
+    try:
+        answered_cnt = 0
+        forced_cnt = 0
+        crashed_cnt = 0
+        skipped_cnt = 0
+        for r in results:
+            st = r.get("status")
+            if st == "CACHED":
+                skipped_cnt += 1
+            elif st == "SUCCESS":
+                vinfo_path = output_dir / r["dataset"] / r["video_id"] / "video_info.json"
+                fr = "answered"
+                if vinfo_path.is_file():
+                    try:
+                        fr = json.loads(vinfo_path.read_text(encoding="utf-8")).get("finish_reason", "answered")
+                    except Exception:
+                        pass
+                if fr == "forced_answer_last_step":
+                    forced_cnt += 1
+                else:
+                    answered_cnt += 1
+            else:
+                crashed_cnt += 1
+        run_info["finished_at"] = iso_now()
+        run_info["counts"] = {
+            "videos_total": total_all_videos,
+            "answered": answered_cnt,
+            "forced_answer": forced_cnt,
+            "crashed": crashed_cnt,
+            "skipped": skipped_cnt,
+        }
+        safe_write_json(output_dir / "run_info.json", run_info, log_errors=run_log_errors)
+        if run_log_errors:
+            append_log_errors(output_dir, run_log_errors)
+    except Exception as exc:
+        append_log_errors(output_dir, [{"video": None, "step": None, "message": f"run_info update failed: {exc}"}])
     tiou_thresholds = [
         float(x.strip()) for x in args.tiou_thresholds.split(",") if x.strip()
     ]
@@ -510,42 +629,49 @@ def main():
     # Print Report
     print(f"\n========================================================")
     print(
-        f"PVSG VALIDATION BENCHMARK RESULTS ({overall_summary.get('count', 0)}/{total_all_videos} completed in {total_elapsed/60:.1f}m)"
+        f"PVSG VALIDATION BENCHMARK RESULTS ({overall_summary.get('successful_count', 0)}/{total_all_videos} succeeded in {total_elapsed/60:.1f}m; crashed=0.0)"
     )
     print(f"========================================================")
     for ds in target_datasets:
         d_metrics = dataset_summaries.get(ds, {})
         cnt = d_metrics.get("count", 0)
+        succ_cnt = d_metrics.get("successful_count", 0)
         if cnt == 0:
-            print(f"\n[{ds.upper()}] No successful evaluations.")
+            print(f"\n[{ds.upper()}] No videos evaluated.")
             continue
+        def _fmt_pct(val):
+            return "n/a" if val is None else f"{val * 100:.2f}%"
+
         obj_p = d_metrics["object_strict"]["precision"] * 100
         obj_r = d_metrics["object_strict"]["recall"] * 100
-        l_obj_r = d_metrics["object_lenient"]["recall"] * 100
-        print(f"\n[{ds.upper()}] ({cnt} videos)")
+        l_obj_r_str = _fmt_pct((d_metrics.get("object_lenient") or {}).get("recall"))
+        print(f"\n[{ds.upper()}] ({succ_cnt}/{cnt} succeeded)")
         print(
-            f"  Object Match: Strict Recall={obj_r:.2f}%, Lenient Recall={l_obj_r:.2f}% (Precision={obj_p:.2f}%)"
+            f"  Object Match: Strict Recall={obj_r:.2f}%, Lenient Recall={l_obj_r_str} (Precision={obj_p:.2f}%)"
         )
         for t in tiou_thresholds:
             t_str = f"{t:.1f}" if isinstance(t, float) else str(t)
             s_r = d_metrics["relations_strict"].get(t_str, {}).get("recall", 0.0) * 100
-            l_r = d_metrics["relations_lenient"].get(t_str, {}).get("recall", 0.0) * 100
+            l_r_str = _fmt_pct((d_metrics.get("relations_lenient") or {}).get(t_str, {}).get("recall"))
             print(
-                f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r:.2f}%"
+                f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r_str}"
             )
+
+    def _fmt_pct_all(val):
+        return "n/a" if val is None else f"{val * 100:.2f}%"
 
     print(f"\n[OVERALL MACRO PVSG BENCHMARK]")
     all_obj_r = overall_summary.get("object_strict", {}).get("recall", 0.0) * 100
-    all_l_obj_r = overall_summary.get("object_lenient", {}).get("recall", 0.0) * 100
+    all_l_obj_r_str = _fmt_pct_all((overall_summary.get("object_lenient") or {}).get("recall"))
     print(
-        f"  Object Match: Strict Recall={all_obj_r:.2f}%, Lenient Recall={all_l_obj_r:.2f}%"
+        f"  Object Match: Strict Recall={all_obj_r:.2f}%, Lenient Recall={all_l_obj_r_str}"
     )
     for t in tiou_thresholds:
         t_str = f"{t:.1f}" if isinstance(t, float) else str(t)
         s_r = overall_summary.get("relations_strict", {}).get(t_str, {}).get("recall", 0.0) * 100
-        l_r = overall_summary.get("relations_lenient", {}).get(t_str, {}).get("recall", 0.0) * 100
+        l_r_str = _fmt_pct_all((overall_summary.get("relations_lenient") or {}).get(t_str, {}).get("recall"))
         print(
-            f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r:.2f}%"
+            f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r_str}"
         )
     print(f"========================================================")
     print(f"Full benchmark results saved to: {summary_file}")

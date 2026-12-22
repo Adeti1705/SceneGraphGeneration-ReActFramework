@@ -7,6 +7,13 @@ import time
 from pathlib import Path
 
 from config import general_config
+from videoseek.interpretability_log import (
+    JUDGE_PROMPT_VERSION,
+    append_log_errors,
+    build_video_info,
+    safe_write_json,
+    sanitize_config_for_log,
+)
 from videoseek.scenegraph_agent import SceneGraphAgent
 from videoseek.tools.scenegraph_tools import to_pvsg_graph, repair_and_parse_scenegraph_json
 from videoseek.utils import call_llm_api, get_message_content
@@ -72,6 +79,12 @@ def parse_args():
     p.add_argument("--max_steps", type=int, default=10, help="Max agent steps.")
     p.add_argument("--pure_react", action="store_true", help="Enable pure ReAct agent mode with full tool autonomy.")
     p.add_argument("--entity_anchored", action="store_true", help="Enable entity-anchored grounding (Hypothesis 1).")
+    p.add_argument(
+        "--vocab_mode",
+        default=None,
+        choices=["none", "reference", "closed"],
+        help="Vocabulary mode for prompts: 'none' (strictly open-vocab), 'reference' (soft reference), or 'closed' (strictly constrained). Defaults to 'none' for svg2test and 'reference' for PVSG.",
+    )
     p.add_argument("--verbose", action="store_true", help="Print step logs.")
     return p.parse_args()
 
@@ -357,47 +370,50 @@ def build_semantic_alignment(pred_graph, gt_graph, config, batch_size=10, cache_
             else:
                 raise
         raw = get_message_content(response)
+        if response is None or not raw.strip():
+            raise RuntimeError(
+                f"Semantic judge ({config.get('model_name')}) failed or returned an empty response "
+                f"for batch of {len(batch)} pairs. Aborting lenient scoring (will report n/a, not mismatch)."
+            )
         cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip(), flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-        if not raw.strip():
-            print(f"Warning: Semantic aligner returned empty response for batch of {len(batch)} pairs; defaulting batch to mismatch.")
-            parsed = []
-        else:
-            try:
-                parsed = json.loads(cleaned)
-            except (TypeError, json.JSONDecodeError):
-                parsed = None
-                match = re.search(r"(\[.*\]|\{.*\})", raw, re.DOTALL)
-                if match:
+        try:
+            parsed = json.loads(cleaned)
+        except (TypeError, json.JSONDecodeError):
+            parsed = None
+            match = re.search(r"(\[.*\]|\{.*\})", raw, re.DOTALL)
+            if match:
+                try:
+                    parsed = json.loads(match.group(1))
+                except Exception:
+                    parsed = None
+
+            # Fallback 1: repair truncated JSON by balancing open braces
+            if not parsed:
+                for suffix in ("]}", "}", "]}", "\"]}", "\"]}"):
                     try:
-                        parsed = json.loads(match.group(1))
+                        # Trim trailing incomplete key/id tokens before balancing
+                        trimmed = re.sub(r',\s*\{[^}]*$', '', cleaned).strip()
+                        candidate = trimmed + suffix
+                        parsed = json.loads(candidate)
+                        if parsed:
+                            break
                     except Exception:
-                        parsed = None
+                        continue
 
-                # Fallback 1: repair truncated JSON by balancing open braces
-                if not parsed:
-                    for suffix in ("]}", "}", "]}", "\"]}", "\"]}"):
-                        try:
-                            # Trim trailing incomplete key/id tokens before balancing
-                            trimmed = re.sub(r',\s*\{[^}]*$', '', cleaned).strip()
-                            candidate = trimmed + suffix
-                            parsed = json.loads(candidate)
-                            if parsed:
-                                break
-                        except Exception:
-                            continue
+            # Fallback 2: regex extract all completed match objects {"id": X, "class": Y}
+            if not parsed:
+                extracted = []
+                for m in re.finditer(r'\{\s*"id"\s*:\s*(\d+)\s*,\s*"class"\s*:\s*"([^"]+)"\s*\}', raw):
+                    extracted.append({"id": int(m.group(1)), "class": m.group(2).strip()})
+                if extracted:
+                    parsed = {"matches": extracted}
 
-                # Fallback 2: regex extract all completed match objects {"id": X, "class": Y}
-                if not parsed:
-                    extracted = []
-                    for m in re.finditer(r'\{\s*"id"\s*:\s*(\d+)\s*,\s*"class"\s*:\s*"([^"]+)"\s*\}', raw):
-                        extracted.append({"id": int(m.group(1)), "class": m.group(2).strip()})
-                    if extracted:
-                        parsed = {"matches": extracted}
-
-                if not parsed:
-                    print(f"Warning: Semantic aligner returned invalid JSON: {raw[:200]!r}; defaulting batch to mismatch.")
-                    parsed = []
+            if not parsed:
+                raise RuntimeError(
+                    f"Semantic judge ({config.get('model_name')}) returned unparseable JSON: {raw[:300]!r}. "
+                    "Aborting lenient scoring (will report n/a, not mismatch)."
+                )
 
         returned = None
         if isinstance(parsed, list):
@@ -561,6 +577,7 @@ def evaluate_scene_graph(
     gt_graph: dict,
     tiou_thresholds=(0.3, 0.5),
     semantic_alignment=None,
+    judge_model_name: str = None,
 ):
     pred_rels = _normalize_graph(pred_graph)
     gt_rels = _normalize_graph(gt_graph)
@@ -573,7 +590,13 @@ def evaluate_scene_graph(
     pred_objects = _normalize_object_labels(pred_graph)
     gt_objects = _normalize_object_labels(gt_graph)
     strict_objects = _score_object_labels(pred_objects, gt_objects)
-    results = {"object_strict": strict_objects}
+    results = {
+        "judge_model": judge_model_name if semantic_alignment is not None else None,
+        "judge_prompt_version": JUDGE_PROMPT_VERSION,
+        "object_strict": strict_objects,
+        "object_lenient": None,
+        "lenient": {threshold: None for threshold in tiou_thresholds},
+    }
     print(
         "Strict object labels: "
         f"{strict_objects['matched']} matches; "
@@ -693,15 +716,42 @@ def evaluate_single_video(
     elapsed = time.time() - t0
 
     traj_dict = traj.to_dict()
+    traj_dict["model_name"] = config.get("model_name")
+    traj_dict["vocab_mode"] = config.get("vocab_mode")
     raw_answer = traj_dict.get("final_answer", "")
 
     video_id = video_path.stem
     run_dir = output_dir / video_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    log_errors = list(getattr(agent, "log_errors", []) or [])
+
     (run_dir / "trajectory.json").write_text(
         json.dumps(traj_dict, indent=2, ensure_ascii=False), encoding="utf-8"
     )
     (run_dir / "answer_raw.txt").write_text(raw_answer, encoding="utf-8")
+
+    # Save <video_dir>/answer_log.json (never crashes run)
+    if getattr(agent, "answer_log", None):
+        safe_write_json(run_dir / "answer_log.json", agent.answer_log, log_errors=log_errors, video=video_id)
+    else:
+        safe_write_json(
+            run_dir / "answer_log.json",
+            {
+                "prompt_full": None,
+                "prompt_tokens": None,
+                "raw_reply": raw_answer,
+                "parse_ok_first_try": None,
+                "retry_used": False,
+                "retry_raw_reply": None,
+                "parse_ok_after_retry": None,
+                "placeholder_objects_removed": [],
+                "graph_before_cleanup": None,
+                "graph_after_cleanup": None,
+                "error": "No answer tool call was executed.",
+            },
+            log_errors=log_errors,
+            video=video_id,
+        )
 
     pred_graph = None
     try:
@@ -718,12 +768,45 @@ def evaluate_single_video(
         or not isinstance(pred_graph.get("relations_seconds"), list)
     ):
         excerpt = raw_answer[:1200].replace("\n", " ")
-        raise ValueError(
+        err_msg = (
             "Scene-graph answer is not valid open-vocabulary JSON with 'objects' and 'relations_seconds' fields. "
             f"Raw answer saved to {run_dir / 'answer_raw.txt'}; excerpt: {excerpt!r}"
         )
+        vinfo = build_video_info(
+            video_id=video_id,
+            source=getattr(args, "dataset_name", None),
+            video_meta=getattr(agent, "video_meta", None),
+            traj_dict=traj_dict,
+            wall_time_s=elapsed,
+            finish_reason="crashed",
+            error=err_msg,
+            model_name=config.get("model_name"),
+            vocab_mode=config.get("vocab_mode"),
+        )
+        safe_write_json(run_dir / "video_info.json", vinfo, log_errors=log_errors, video=video_id)
+        if log_errors:
+            append_log_errors(output_dir.parent if output_dir.name in ("vidor", "epic_kitchen", "ego4d", "svg2test") else output_dir, log_errors)
+        raise ValueError(err_msg)
+
+    finish_reason_v = "forced_answer_last_step" if getattr(agent, "forced_answer_last_step", False) else "answered"
+    vinfo = build_video_info(
+        video_id=video_id,
+        source=getattr(args, "dataset_name", None),
+        video_meta=getattr(agent, "video_meta", None),
+        traj_dict=traj_dict,
+        wall_time_s=elapsed,
+        finish_reason=finish_reason_v,
+        error=None,
+        model_name=config.get("model_name"),
+        vocab_mode=config.get("vocab_mode"),
+    )
+    safe_write_json(run_dir / "video_info.json", vinfo, log_errors=log_errors, video=video_id)
+    if log_errors:
+        append_log_errors(output_dir.parent if output_dir.name in ("vidor", "epic_kitchen", "ego4d", "svg2test") else output_dir, log_errors)
 
     pred_graph["video_id"] = video_path.stem
+    pred_graph["model_name"] = config.get("model_name")
+    pred_graph["vocab_mode"] = config.get("vocab_mode")
     pred_graph["meta"] = agent.video_meta
     if (run_dir / "error.txt").is_file():
         try:
@@ -782,11 +865,13 @@ def evaluate_single_video(
         tiou_thresholds = tuple(
             float(x.strip()) for x in args.tiou_thresholds.split(",") if x.strip()
         )
+        active_judge_name = (judge_config or config).get("model_name") if (args.lenient_semantic and semantic_alignment is not None) else None
         evaluation = evaluate_scene_graph(
             pred_graph,
             gt_record,
             tiou_thresholds=tiou_thresholds,
             semantic_alignment=semantic_alignment,
+            judge_model_name=active_judge_name,
         )
         (run_dir / "evaluation.json").write_text(
             json.dumps(evaluation, indent=2, ensure_ascii=False),
@@ -904,11 +989,13 @@ def evaluate_saved_predictions(
                 except Exception as e:
                     print(f"Warning: lenient alignment failed for {video_id} ({e}); strict only.")
 
+        active_judge_name = (judge_config or {}).get("model_name") if (args.lenient_semantic and semantic_alignment is not None) else None
         evaluation = evaluate_scene_graph(
             pred_graph,
             gt_record,
             tiou_thresholds=tiou_thresholds,
             semantic_alignment=semantic_alignment,
+            judge_model_name=active_judge_name,
         )
         (run_dir / "evaluation.json").write_text(
             json.dumps(evaluation, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -967,21 +1054,33 @@ def main():
         with taxonomy_path.open("r", encoding="utf-8") as f:
             taxonomy_data = json.load(f)
 
-    # Only pass reference vocabulary for closed-taxonomy datasets (e.g. PVSG {'thing': ..., 'stuff': ...}).
-    # For open-vocabulary test sets like SVG2test, do NOT leak test-set labels into prompts.
+    # Unified vocabulary mode (none | reference | closed) for both PVSG and SVG2test.
+    # SVG2test must NEVER receive its own test-set labels from svg2test_gt.json.
     raw_objects_vocab = taxonomy_data.get("objects", {}) if taxonomy_data else {}
-    is_open_vocab_test = (
-        not args.taxonomy_file
-        and (
-            str(args.dataset_name or "").lower() == "svg2test"
-            or (isinstance(taxonomy_data, dict) and str(taxonomy_data.get("dataset_name", "")).lower() == "svg2test")
-            or (isinstance(raw_objects_vocab, dict) and "thing" not in raw_objects_vocab and "stuff" not in raw_objects_vocab)
-        )
+    is_svg2_gt = (
+        str(args.dataset_name or "").lower() == "svg2test"
+        or (isinstance(taxonomy_data, dict) and str(taxonomy_data.get("dataset_name", "")).lower() == "svg2test")
     )
-    if is_open_vocab_test:
+    has_closed_taxonomy = isinstance(raw_objects_vocab, dict) and ("thing" in raw_objects_vocab or "stuff" in raw_objects_vocab)
+
+    vocab_mode = args.vocab_mode
+    if vocab_mode is None:
+        vocab_mode = "none" if (is_svg2_gt or not has_closed_taxonomy) else "reference"
+
+    if vocab_mode == "none":
         object_categories = {}
         predicates = []
     else:
+        if is_svg2_gt and not args.taxonomy_file:
+            raise ValueError(
+                f"--vocab_mode={vocab_mode!r} cannot use test-set labels from svg2test_gt.json. "
+                "Use --vocab_mode none (open-vocabulary) or pass an external --taxonomy_file."
+            )
+        if not has_closed_taxonomy:
+            raise ValueError(
+                f"--vocab_mode={vocab_mode!r} requires a closed taxonomy dict with 'thing'/'stuff' keys "
+                "(not test-set index maps). Use --vocab_mode none or pass --taxonomy_file."
+            )
         object_categories = raw_objects_vocab
         predicates = taxonomy_data.get("relations", []) if taxonomy_data else []
 
@@ -1012,6 +1111,7 @@ def main():
         "temperature": 0,
         "scenegraph_object_categories": object_categories,
         "scenegraph_predicates": predicates,
+        "vocab_mode": vocab_mode,
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
     })
@@ -1083,6 +1183,7 @@ def main():
         "temperature": 0.2,
         "scenegraph_object_categories": object_categories,
         "scenegraph_predicates": predicates,
+        "vocab_mode": vocab_mode,
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
     })
@@ -1148,63 +1249,98 @@ def main():
             print(f"Error evaluating {v_path.name}: {e}")
             error_dir = output_dir / v_path.stem
             error_dir.mkdir(parents=True, exist_ok=True)
+            err_text = f"{type(e).__name__}: {e}"
             (error_dir / "error.txt").write_text(
-                f"{type(e).__name__}: {e}\n", encoding="utf-8"
+                f"{err_text}\n", encoding="utf-8"
             )
+            video_info_path = error_dir / "video_info.json"
+            if not video_info_path.is_file():
+                try:
+                    crashed_info = build_video_info(
+                        video_id=v_path.stem,
+                        source=args.dataset_name or None,
+                        video_meta=None,
+                        traj_dict=None,
+                        wall_time_s=0.0,
+                        finish_reason="crashed",
+                        error=err_text,
+                        model_name=config_base.get("model_name"),
+                        vocab_mode=config_base.get("vocab_mode"),
+                    )
+                    safe_write_json(video_info_path, crashed_info)
+                except Exception:
+                    pass
             results.append({"video_id": v_path.stem, "error": str(e)})
 
-    # Summary
+    # Summary (crashed videos count as 0.0, matching report_metrics.py)
     successful = [r for r in results if r.get("evaluation") is not None]
-    if len(videos) > 1 and successful:
-        n = len(successful)
+    if len(videos) > 1 and results:
+        total = len(videos)
+        n_ok = len(successful)
         summary = {
-            "total_videos": len(videos),
-            "successful_evaluations": n,
+            "total_videos": total,
+            "successful_evaluations": n_ok,
+            "crashed_videos": total - n_ok,
             "agent_model": config_base["model_name"],
             "judge_model": judge_config["model_name"] if args.lenient_semantic else None,
             "object_strict": {
-                "precision": sum(r["evaluation"]["object_strict"]["precision"] for r in successful) / n,
-                "recall": sum(r["evaluation"]["object_strict"]["recall"] for r in successful) / n,
+                "precision": sum(r["evaluation"]["object_strict"]["precision"] for r in successful) / total,
+                "recall": sum(r["evaluation"]["object_strict"]["recall"] for r in successful) / total,
             },
             "relations_strict": {},
         }
         for thresh in tiou_thresholds:
             summary["relations_strict"][str(thresh)] = {
-                "precision": sum(r["evaluation"].get(thresh, {}).get("precision", 0.0) for r in successful) / n,
-                "recall": sum(r["evaluation"].get(thresh, {}).get("recall", 0.0) for r in successful) / n,
+                "precision": sum(r["evaluation"].get(thresh, {}).get("precision", 0.0) for r in successful) / total,
+                "recall": sum(r["evaluation"].get(thresh, {}).get("recall", 0.0) for r in successful) / total,
             }
 
         if args.lenient_semantic:
+            has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
             summary["object_lenient"] = {
-                "precision": sum(r["evaluation"].get("object_lenient", {}).get("precision", 0.0) for r in successful) / n,
-                "recall": sum(r["evaluation"].get("object_lenient", {}).get("recall", 0.0) for r in successful) / n,
+                "precision": (
+                    sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
+                    if has_lenient_obj else None
+                ),
+                "recall": (
+                    sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
+                    if has_lenient_obj else None
+                ),
             }
             summary["relations_lenient"] = {}
             for thresh in tiou_thresholds:
+                valid_t = [
+                    (r["evaluation"].get("lenient") or {}).get(thresh)
+                    for r in successful
+                    if isinstance((r["evaluation"].get("lenient") or {}).get(thresh), dict)
+                ]
                 summary["relations_lenient"][str(thresh)] = {
-                    "precision": sum(r["evaluation"].get("lenient", {}).get(thresh, {}).get("precision", 0.0) for r in successful) / n,
-                    "recall": sum(r["evaluation"].get("lenient", {}).get(thresh, {}).get("recall", 0.0) for r in successful) / n,
+                    "precision": (sum(e.get("precision", 0.0) for e in valid_t) / total) if valid_t else None,
+                    "recall": (sum(e.get("recall", 0.0) for e in valid_t) / total) if valid_t else None,
                 }
 
         (output_dir / "batch_summary.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
         )
 
+        def _fmt(v):
+            return "n/a" if v is None else f"{v*100:.2f}%"
+
         print("\n" + "=" * 55)
-        print(f"BATCH EVALUATION SUMMARY ({n}/{len(videos)} videos)")
+        print(f"BATCH EVALUATION SUMMARY ({n_ok}/{total} succeeded; crashed=0.0)")
         print("=" * 55)
-        print(f"Strict Object Match: Precision={summary['object_strict']['precision']*100:.2f}%, Recall={summary['object_strict']['recall']*100:.2f}%")
+        print(f"Strict Object Match: Precision={_fmt(summary['object_strict']['precision'])}, Recall={_fmt(summary['object_strict']['recall'])}")
         if args.lenient_semantic:
-            print(f"Lenient Object Match: Precision={summary['object_lenient']['precision']*100:.2f}%, Recall={summary['object_lenient']['recall']*100:.2f}%")
+            print(f"Lenient Object Match: Precision={_fmt(summary['object_lenient']['precision'])}, Recall={_fmt(summary['object_lenient']['recall'])}")
         print("-" * 55)
         for thresh in tiou_thresholds:
-            s_p = summary["relations_strict"][str(thresh)]["precision"] * 100
-            s_r = summary["relations_strict"][str(thresh)]["recall"] * 100
-            line = f"Strict Rel tIoU>={thresh}: Precision={s_p:.2f}%, Recall={s_r:.2f}%"
+            s_p = _fmt(summary["relations_strict"][str(thresh)]["precision"])
+            s_r = _fmt(summary["relations_strict"][str(thresh)]["recall"])
+            line = f"Strict Rel tIoU>={thresh}: Precision={s_p}, Recall={s_r}"
             if args.lenient_semantic:
-                l_p = summary["relations_lenient"][str(thresh)]["precision"] * 100
-                l_r = summary["relations_lenient"][str(thresh)]["recall"] * 100
-                line += f" | Lenient: Precision={l_p:.2f}%, Recall={l_r:.2f}%"
+                l_p = _fmt(summary["relations_lenient"][str(thresh)]["precision"])
+                l_r = _fmt(summary["relations_lenient"][str(thresh)]["recall"])
+                line += f" | Lenient: Precision={l_p}, Recall={l_r}"
             print(line)
         print("=" * 55)
         print(f"Summary saved to: {output_dir / 'batch_summary.json'}")

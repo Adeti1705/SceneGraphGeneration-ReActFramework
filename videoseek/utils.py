@@ -10,6 +10,80 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
+import atexit
+import threading
+from types import SimpleNamespace
+
+_CALL_LOG_LOCAL = threading.local()
+
+
+def start_call_recording() -> None:
+    """Begin recording call_llm_api invocations on the current thread."""
+    _CALL_LOG_LOCAL.active = True
+    _CALL_LOG_LOCAL.calls = []
+
+
+def drain_recorded_calls() -> list:
+    """Return and clear recorded call_llm_api entries for the current step."""
+    calls = getattr(_CALL_LOG_LOCAL, "calls", None)
+    if not calls:
+        return []
+    out = list(calls)
+    calls.clear()
+    return out
+
+
+def stop_call_recording() -> list:
+    """Stop recording and return any remaining calls."""
+    out = drain_recorded_calls()
+    _CALL_LOG_LOCAL.active = False
+    return out
+
+
+def _extract_usage_tokens(response) -> tuple:
+    """Extract (tokens_in, tokens_out) from a litellm/OpenAI or agy response."""
+    if response is None:
+        return None, None
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, dict):
+        usage = response.get("usage")
+    if usage is None:
+        return None, None
+    if isinstance(usage, dict):
+        tin = usage.get("prompt_tokens", usage.get("input_tokens"))
+        tout = usage.get("completion_tokens", usage.get("output_tokens"))
+    else:
+        tin = getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", None))
+        tout = getattr(usage, "completion_tokens", getattr(usage, "output_tokens", None))
+    try:
+        tin = int(tin) if tin is not None else None
+    except (TypeError, ValueError):
+        tin = None
+    try:
+        tout = int(tout) if tout is not None else None
+    except (TypeError, ValueError):
+        tout = None
+    return tin, tout
+
+
+def _record_call_entry(purpose, model_name, response, elapsed_s: float, retries: int, error: str = None) -> None:
+    try:
+        if not getattr(_CALL_LOG_LOCAL, "active", False):
+            return
+        tin, tout = _extract_usage_tokens(response)
+        _CALL_LOG_LOCAL.calls.append({
+            "purpose": purpose,
+            "model": model_name,
+            "tokens_in": tin,
+            "tokens_out": tout,
+            "time_s": round(float(elapsed_s), 2),
+            "retries": int(retries),
+            "error": error,
+        })
+    except Exception:
+        pass
+
+
 def retry_with_exponential_backoff(
     func,
     initial_delay: float = 1,
@@ -23,11 +97,16 @@ def retry_with_exponential_backoff(
         # Initialize variables
         num_retries = 0
         delay = initial_delay
+        t0 = time.perf_counter()
+        purpose = kwargs.pop("_purpose", None)
+        model_name = kwargs.get("model_name") or (args[0] if args else None)
 
         # Loop until a successful response or max_retries is hit or an exception is raised
         while True:
             try:
-                return func(*args, **kwargs)
+                res = func(*args, **kwargs)
+                _record_call_entry(purpose, model_name, res, time.perf_counter() - t0, num_retries, None)
+                return res
             # Raise exceptions for any errors not specified
             except Exception as e:
                 err_lower = str(e).lower()
@@ -54,6 +133,7 @@ def retry_with_exponential_backoff(
                     # Check if max retries has been reached
                     if num_retries > max_retries:
                         print("Max retries reached. Exiting.")
+                        _record_call_entry(purpose, model_name, None, time.perf_counter() - t0, num_retries, str(e))
                         return None
 
                     # Increment the delay
@@ -63,6 +143,7 @@ def retry_with_exponential_backoff(
                     time.sleep(delay)
                 else:
                     print(f"Non-retryable error: {str(e)}")
+                    _record_call_entry(purpose, model_name, None, time.perf_counter() - t0, num_retries, str(e))
                     return None
 
     return wrapper
@@ -119,10 +200,6 @@ def encode_frame_contact_sheet(frames, timestamps) -> str:
     sheet.save(output, format="JPEG", quality=85)
     return base64.b64encode(output.getvalue()).decode("utf-8")
 
-
-import atexit
-import threading
-from types import SimpleNamespace
 
 _AGY_BACKEND = None
 _AGY_LOCK = threading.Lock()

@@ -59,6 +59,12 @@ def _flatten_object_categories(object_categories) -> list[str]:
 
 
 def _ontology_guidance(config: dict) -> str:
+    vocab_mode = str(config.get("vocab_mode", "reference")).strip().lower()
+    if vocab_mode == "none":
+        return (
+            "Use concise, visually grounded open-vocabulary labels. "
+            "Treat subtitles as context, never as visual evidence."
+        )
     categories = config.get("scenegraph_object_categories", {})
     predicates = config.get("scenegraph_predicates", [])
     flat_cats = _flatten_object_categories(categories)
@@ -68,11 +74,17 @@ def _ontology_guidance(config: dict) -> str:
     if predicates:
         lines.append(f"Reference predicates: {json.dumps(predicates)}")
     if lines:
-        lines.append(
-            "These vocabularies are references, not constraints on raw observations. "
-            "Use concise, visually grounded open-vocabulary labels; do not force an inexact label. "
-            "Treat subtitles as context, never as visual evidence."
-        )
+        if vocab_mode == "closed":
+            lines.append(
+                "You MUST choose object categories and predicates strictly from the provided vocabularies above. "
+                "Treat subtitles as context, never as visual evidence."
+            )
+        else:
+            lines.append(
+                "These vocabularies are references, not constraints on raw observations. "
+                "Use concise, visually grounded open-vocabulary labels; do not force an inexact label. "
+                "Treat subtitles as context, never as visual evidence."
+            )
     else:
         lines.append(
             "Use concise, visually grounded open-vocabulary labels. "
@@ -160,9 +172,26 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
         reasoning_effort=config.get("reasoning_effort"),
         seed=config.get("seed", 42),
         temperature=config.get("temperature", 0.2),
+        _purpose="vlm",
     )
 
     res_str = get_message_content(response)
+    log_meta = parameters.get("_log_meta")
+    if isinstance(log_meta, dict):
+        try:
+            log_meta.update({
+                "requested_window": None,
+                "used_window": [0.0, round(float(duration), 2)],
+                "window_was_clipped": False,
+                "frame_times": [round(float(idx / fps), 2) for idx in indices],
+                "frame_indices": [int(idx) for idx in indices],
+                "num_frames": int(len(indices)),
+                "vlm_query": None,
+                "vlm_prompt_full": prompt_text,
+                "vlm_reply_full": res_str,
+            })
+        except Exception:
+            pass
     if not res_str or set(res_str) == {"!"}:
         return "Failed to extract overview entity inventory. Check vision capability of model."
     return res_str
@@ -175,9 +204,9 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
     subtitles_str = convert_to_free_form_text_representation(subtitles, content_type="subtitle")
 
     fps = _source_fps(vr)
-    start_time = float(parameters.get("start_time", 0))
-    end_time = float(parameters.get("end_time", len(vr) / fps))
-    start_time, end_time = _clip_interval(vr, start_time, end_time)
+    raw_start = float(parameters.get("start_time", 0))
+    raw_end = float(parameters.get("end_time", len(vr) / fps))
+    start_time, end_time = _clip_interval(vr, raw_start, raw_end)
     query = parameters.get("query", "What interactions and spatial relationships occur in this segment?")
 
     interval_seconds = max(0.0, end_time - start_time)
@@ -205,6 +234,17 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 
+    vocab_mode = (config.get("vocab_mode") or "reference").strip().lower()
+    if vocab_mode == "none":
+        pred_instruction = "- Predicate: choose the single most precise, concise lowercase predicate phrase.\n"
+    elif vocab_mode == "closed":
+        pred_instruction = "- Predicate: choose the single most precise predicate strictly from the allowed predicate list.\n"
+    else:
+        pred_instruction = (
+            "- Predicate: choose the single most precise predicate. When the reference predicate list contains "
+            "an accurate match, use it EXACTLY as written. Only use another phrase when no listed predicate is visually accurate.\n"
+        )
+
     prompt_text = (
         f"Segment Interval: {start_time:.1f}s to {end_time:.1f}s\n"
         f"Sampled Frame Timestamps: {', '.join(timestamps)}\n"
@@ -218,7 +258,7 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
         "3. Any newly appearing objects (both foreground 'things' and background/structural 'stuff') and distinct instances of the same category (e.g., Adult 1, Adult 2, Child 1).\n\n"
         "For each candidate, report:\n"
         "- Subject category and distinguishing attributes (or instance identifier)\n"
-        "- Predicate: choose the single most precise predicate. When the PVSG predicate list contains an accurate match, use it EXACTLY as written. Only use a non-PVSG phrase when no listed predicate is visually accurate.\n"
+        f"{pred_instruction}"
         "- Object category and distinguishing attributes (or instance identifier)\n"
         "- Temporal bounds in seconds: For ongoing/static relations, span across the timestamps where they co-exist in that state. For transient actions, tightly bound start/end to the specific timestamps where the action occurs. Keep discontinuous intervals separate."
     )
@@ -235,9 +275,26 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
         reasoning_effort=config.get("reasoning_effort"),
         seed=config.get("seed", 42),
         temperature=config.get("temperature", 0.2),
+        _purpose="vlm",
     )
 
     res_str = get_message_content(response)
+    log_meta = parameters.get("_log_meta")
+    if isinstance(log_meta, dict):
+        try:
+            log_meta.update({
+                "requested_window": [round(raw_start, 2), round(raw_end, 2)],
+                "used_window": [round(float(start_time), 2), round(float(end_time), 2)],
+                "window_was_clipped": bool(abs(start_time - raw_start) > 1e-3 or abs(end_time - raw_end) > 1e-3),
+                "frame_times": [round(float(idx / fps), 2) for idx in indices],
+                "frame_indices": [int(idx) for idx in indices],
+                "num_frames": int(len(indices)),
+                "vlm_query": query,
+                "vlm_prompt_full": prompt_text,
+                "vlm_reply_full": res_str,
+            })
+        except Exception:
+            pass
     if not res_str or set(res_str) == {"!"}:
         return "Failed to extract skim relationships. Check vision capability of model."
     return res_str
@@ -249,11 +306,11 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
     subtitles = parameters.get("subtitles", [])
     subtitles_str = convert_to_free_form_text_representation(subtitles, content_type="subtitle")
     fps = _source_fps(vr)
-    start_time = float(parameters.get("start_time", 0))
-    end_time = float(parameters.get("end_time", start_time + 4.0))
+    raw_start = float(parameters.get("start_time", 0))
+    raw_end = float(parameters.get("end_time", raw_start + 4.0))
     max_focus_seconds = float(config.get("scenegraph_focus_max_seconds", 4.0))
     start_time, end_time = _clip_interval(
-        vr, start_time, end_time, max_seconds=max_focus_seconds
+        vr, raw_start, raw_end, max_seconds=max_focus_seconds
     )
     query = parameters.get("query", "Verify precise spatial predicate and contact interaction.")
 
@@ -304,9 +361,26 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         reasoning_effort=config.get("reasoning_effort"),
         seed=config.get("seed", 42),
         temperature=config.get("temperature", 0.2),
+        _purpose="vlm",
     )
 
     res_str = get_message_content(response)
+    log_meta = parameters.get("_log_meta")
+    if isinstance(log_meta, dict):
+        try:
+            log_meta.update({
+                "requested_window": [round(raw_start, 2), round(raw_end, 2)],
+                "used_window": [round(float(start_time), 2), round(float(end_time), 2)],
+                "window_was_clipped": bool(abs(start_time - raw_start) > 1e-3 or abs(end_time - raw_end) > 1e-3),
+                "frame_times": [round(float(idx / fps), 2) for idx in indices],
+                "frame_indices": [int(idx) for idx in indices],
+                "num_frames": int(len(indices)),
+                "vlm_query": query,
+                "vlm_prompt_full": prompt_text,
+                "vlm_reply_full": res_str,
+            })
+        except Exception:
+            pass
     if not res_str or set(res_str) == {"!"}:
         return "Failed to verify focus predicate details. Check vision capability of model."
     return res_str
@@ -728,13 +802,77 @@ def _deduplicate_observation_text(text: str) -> str:
     return "\n\n".join(deduped_blocks)
 
 
-def extract_anchored_catalog(overview_text: str, object_categories: dict, config: dict) -> list[dict]:
+def extract_reply_triplets(reply_text: str, config: dict) -> list:
+    """Logging-only helper: extracts [subject, predicate, object, start_sec, end_sec]
+    triplets from a VLM overview/skim/focus reply. Never added to agent history."""
+    if not reply_text or not isinstance(reply_text, str) or len(reply_text.strip()) < 10:
+        return []
+    prompt = [
+        {
+            "role": "system",
+            "content": (
+                "Extract every relationship mentioned in the observation text as JSON: "
+                '{"triplets": [["subject", "predicate", "object", start_sec, end_sec]]}. '
+                "Use null for start_sec or end_sec if no timestamp is stated. "
+                "Output ONLY valid raw JSON starting with '{'."
+            ),
+        },
+        {"role": "user", "content": reply_text},
+    ]
+    try:
+        resp = call_llm_api(
+            messages=prompt,
+            model_name=config["model_name"],
+            api_base=config["api_base"],
+            api_key=config["api_key"],
+            api_version=config.get("api_version"),
+            max_tokens=min(config.get("max_tokens", 2048), 2048),
+            reasoning_effort=config.get("reasoning_effort"),
+            seed=config.get("seed", 42),
+            temperature=0.0,
+            return_json=True,
+            _purpose="triplet_extract",
+        )
+        content = get_message_content(resp)
+        if not content:
+            return []
+        text = content.strip()
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+            if m:
+                text = m.group(1)
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            parsed = json.loads(text[start : end + 1])
+            triplets = parsed.get("triplets", [])
+            if isinstance(triplets, list):
+                cleaned = []
+                for t in triplets:
+                    if isinstance(t, (list, tuple)) and len(t) >= 3:
+                        s_t = round(float(t[3]), 2) if len(t) > 3 and t[3] is not None else None
+                        e_t = round(float(t[4]), 2) if len(t) > 4 and t[4] is not None else None
+                        cleaned.append([str(t[0]), str(t[1]), str(t[2]), s_t, e_t])
+                return cleaned
+    except Exception:
+        pass
+    return []
+
+
+def extract_anchored_catalog(overview_text: str, object_categories: dict, config: dict, log_meta: dict = None) -> list[dict]:
     """Extracts a clean, canonical object inventory from the overview observation text."""
     if not overview_text or not isinstance(overview_text, str) or len(overview_text.strip()) < 20:
         return []
 
-    cat_list = _flatten_object_categories(object_categories)
-    if cat_list:
+    vocab_mode = str(config.get("vocab_mode", "reference")).strip().lower()
+    cat_list = [] if vocab_mode == "none" else _flatten_object_categories(object_categories)
+    if cat_list and vocab_mode == "closed":
+        naming_rule = (
+            "2. You MUST map each object category strictly to one of the categories in the provided list. "
+            "Never output placeholder strings like '...' or 'object_name'.\n"
+        )
+        vocab_section = f"Allowed categories:\n{json.dumps(cat_list)}\n\n"
+    elif cat_list:
         naming_rule = (
             "2. Use the closest category from the provided reference list; "
             "if none fits cleanly, use a short, visually grounded plain lowercase name. "
@@ -748,6 +886,10 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
             "Never output placeholder strings like '...' or 'object_name'.\n"
         )
         vocab_section = ""
+
+    overview_slice = overview_text[:3500]
+    if isinstance(log_meta, dict):
+        log_meta["catalog_update_input_chars"] = len(overview_slice)
 
     clean_prompt = [
         {
@@ -768,7 +910,7 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
             "role": "user",
             "content": (
                 f"{vocab_section}"
-                f"Video Overview Observation:\n{overview_text[:3500]}\n\n"
+                f"Video Overview Observation:\n{overview_slice}\n\n"
                 "Extract the canonical object inventory JSON."
             ),
         },
@@ -786,8 +928,11 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
             seed=config.get("seed", 42),
             temperature=0.0,
             return_json=True,
+            _purpose="catalog_update",
         )
         content = get_message_content(response)
+        if isinstance(log_meta, dict):
+            log_meta["catalog_update_reply_full"] = content
         parsed = repair_and_parse_scenegraph_json(content)
         objects = parsed.get("objects", [])
         clean_objects = []
@@ -815,6 +960,8 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
         return clean_objects
     except Exception as e:
         print(f"Warning: failed to extract anchored catalog: {e}")
+        if isinstance(log_meta, dict):
+            log_meta["catalog_update_error"] = f"extract_anchored_catalog failed: {type(e).__name__}: {e}"
         return []
 
 
@@ -823,6 +970,7 @@ def update_anchored_catalog_from_observation(
     observation_text: str,
     object_categories: dict,
     config: dict,
+    log_meta: dict = None,
 ) -> list[dict]:
     """Discovers newly appearing objects in skim/focus observations and appends them monotonically."""
     if not observation_text or not existing_catalog or len(observation_text.strip()) < 30:
@@ -831,6 +979,9 @@ def update_anchored_catalog_from_observation(
     cat_list = _flatten_object_categories(object_categories)
     next_id = max((o["object_id"] for o in existing_catalog), default=0) + 1
     ref_cat_line = f"Reference Categories: {json.dumps(cat_list)}\n" if cat_list else ""
+    obs_slice = observation_text[:2000]
+    if isinstance(log_meta, dict):
+        log_meta["catalog_update_input_chars"] = len(obs_slice)
 
     clean_prompt = [
         {
@@ -847,7 +998,7 @@ def update_anchored_catalog_from_observation(
             "content": (
                 f"Existing Catalog: {json.dumps([o['category'] for o in existing_catalog])}\n"
                 f"{ref_cat_line}\n"
-                f"Observation:\n{observation_text[:2000]}"
+                f"Observation:\n{obs_slice}"
             ),
         },
     ]
@@ -864,8 +1015,11 @@ def update_anchored_catalog_from_observation(
             seed=config.get("seed", 42),
             temperature=0.0,
             return_json=True,
+            _purpose="catalog_update",
         )
         content = get_message_content(response)
+        if isinstance(log_meta, dict):
+            log_meta["catalog_update_reply_full"] = content
         parsed = repair_and_parse_scenegraph_json(content)
         new_objs = parsed.get("new_objects", [])
         updated = list(existing_catalog)
@@ -878,6 +1032,8 @@ def update_anchored_catalog_from_observation(
                 curr_id += 1
         return updated
     except Exception as e:
+        if isinstance(log_meta, dict):
+            log_meta["catalog_update_error"] = f"update_anchored_catalog_from_observation failed: {type(e).__name__}: {e}"
         return existing_catalog
 
 
@@ -953,12 +1109,15 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
             "   - SUPPORT ATTRIBUTION: a support relation `on` connects an object to the surface it physically rests upon."
         )
 
-    flat_cats = _flatten_object_categories(object_categories)
+    vocab_mode = str(config.get("vocab_mode", "reference")).strip().lower()
+    flat_cats = [] if vocab_mode == "none" else _flatten_object_categories(object_categories)
     vocab_lines = []
     if flat_cats:
-        vocab_lines.append(f"Reference object categories (for reference only): {json.dumps(object_categories)}")
-    if predicates:
-        vocab_lines.append(f"Reference predicates (for reference only): {json.dumps(predicates)}")
+        label_hdr = "Allowed object categories (choose strictly from this list)" if vocab_mode == "closed" else "Reference object categories (for reference only)"
+        vocab_lines.append(f"{label_hdr}: {json.dumps(object_categories)}")
+    if vocab_mode != "none" and predicates:
+        pred_hdr = "Allowed predicates (choose strictly from this list)" if vocab_mode == "closed" else "Reference predicates (for reference only)"
+        vocab_lines.append(f"{pred_hdr}: {json.dumps(predicates)}")
     vocab_block = ("\n".join(vocab_lines) + "\n\n") if vocab_lines else "\n"
 
     clean_prompt = [
@@ -1004,6 +1163,25 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
     else:
         answer_max_tokens = 8192
 
+    import copy
+    from ..utils import _extract_usage_tokens
+
+    answer_log = parameters.get("_answer_log")
+    if isinstance(answer_log, dict):
+        answer_log.update({
+            "prompt_full": f"[SYSTEM]\n{clean_prompt[0]['content']}\n\n[USER]\n{clean_prompt[1]['content']}",
+            "prompt_tokens": None,
+            "raw_reply": None,
+            "parse_ok_first_try": None,
+            "retry_used": False,
+            "retry_raw_reply": None,
+            "parse_ok_after_retry": None,
+            "placeholder_objects_removed": [],
+            "graph_before_cleanup": None,
+            "graph_after_cleanup": None,
+            "error": None,
+        })
+
     response = call_llm_api(
         messages=clean_prompt,
         model_name=config["model_name"],
@@ -1015,12 +1193,23 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         seed=config.get("seed", 42),
         temperature=0.1,
         return_json=True,
+        _purpose="answer",
     )
 
     res_str = get_message_content(response)
+    if isinstance(answer_log, dict):
+        tin, _ = _extract_usage_tokens(response)
+        answer_log["prompt_tokens"] = tin
+        answer_log["raw_reply"] = res_str
+
     try:
         graph = repair_and_parse_scenegraph_json(res_str)
-    except ValueError:
+        if isinstance(answer_log, dict):
+            answer_log["parse_ok_first_try"] = True
+    except ValueError as first_exc:
+        if isinstance(answer_log, dict):
+            answer_log["parse_ok_first_try"] = False
+            answer_log["retry_used"] = True
         # Retry once with an explicit JSON-only correction prompt
         retry_prompt = clean_prompt + [
             {"role": "assistant", "content": res_str[:2000]},
@@ -1044,21 +1233,46 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
             seed=config.get("seed", 42),
             temperature=0.0,
             return_json=True,
+            _purpose="answer",
         )
         res_str = get_message_content(retry_response)
-        graph = repair_and_parse_scenegraph_json(res_str)
+        if isinstance(answer_log, dict):
+            answer_log["retry_raw_reply"] = res_str
+        try:
+            graph = repair_and_parse_scenegraph_json(res_str)
+            if isinstance(answer_log, dict):
+                answer_log["parse_ok_after_retry"] = True
+        except ValueError as retry_exc:
+            if isinstance(answer_log, dict):
+                answer_log["parse_ok_after_retry"] = False
+                answer_log["error"] = str(retry_exc)
+            raise
+
+    if isinstance(answer_log, dict):
+        try:
+            answer_log["graph_before_cleanup"] = copy.deepcopy(graph)
+        except Exception:
+            pass
 
     # Reject placeholder object categories (e.g. "object_name")
     _placeholders = {"object_name", "category", "placeholder", "..."}
+    removed_placeholders = []
     if isinstance(graph.get("objects"), list):
-        filtered_objs = [
-            o for o in graph["objects"]
-            if not (isinstance(o, dict) and str(o.get("category", o.get("label", ""))).strip().lower() in _placeholders)
-        ]
+        filtered_objs = []
+        for o in graph["objects"]:
+            if isinstance(o, dict) and str(o.get("category", o.get("label", ""))).strip().lower() in _placeholders:
+                removed_placeholders.append(str(o.get("category", o.get("label", ""))).strip())
+            else:
+                filtered_objs.append(o)
+        if isinstance(answer_log, dict):
+            answer_log["placeholder_objects_removed"] = removed_placeholders
         if filtered_objs:
             graph["objects"] = filtered_objs
         elif graph["objects"]:
-            raise ValueError(f"Scene graph answer contained only placeholder object categories: {res_str}")
+            err_msg = f"Scene graph answer contained only placeholder object categories: {res_str}"
+            if isinstance(answer_log, dict):
+                answer_log["error"] = err_msg
+            raise ValueError(err_msg)
 
     if anchored_objects:
         id_to_anchored = {o["object_id"]: o for o in anchored_objects}
@@ -1092,5 +1306,13 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         raw_graph = _to_open_vocabulary_graph(graph, video_id, meta)
     except (TypeError, ValueError) as exc:
         relation_excerpt = repr(graph.get("relations_seconds"))[:1200]
-        raise ValueError(f"{exc}; relations_seconds excerpt: {relation_excerpt}") from exc
+        err_msg = f"{exc}; relations_seconds excerpt: {relation_excerpt}"
+        if isinstance(answer_log, dict):
+            answer_log["error"] = err_msg
+        raise ValueError(err_msg) from exc
+    if isinstance(answer_log, dict):
+        try:
+            answer_log["graph_after_cleanup"] = copy.deepcopy(raw_graph)
+        except Exception:
+            pass
     return json.dumps(raw_graph, ensure_ascii=False)

@@ -403,17 +403,62 @@ def main():
 
     all_results = {}
     missing_lenient = []
+    crashed_videos = []
 
-    # Find candidate run directories directly or recursively
-    candidate_dirs = sorted([p for p in pred_dir.iterdir() if p.is_dir() and (p / "scenegraph_raw.json").is_file()])
+    # Find ALL video run directories (including crashed ones with error.txt / eval_run.log / trajectory.json
+    # that did not produce scenegraph_raw.json) so crashed videos are scored as 0, never skipped.
+    _run_markers = ("scenegraph_raw.json", "error.txt", "eval_run.log", "trajectory.json", "answer_raw.txt")
+    def _is_video_dir(p: Path) -> bool:
+        return p.is_dir() and any((p / m).is_file() for m in _run_markers)
+
+    candidate_dirs = sorted([p for p in pred_dir.iterdir() if _is_video_dir(p)])
     if not candidate_dirs:
-        candidate_dirs = sorted({p.parent for p in pred_dir.rglob("scenegraph_raw.json")})
+        found = set()
+        for m in _run_markers:
+            for f in pred_dir.rglob(m):
+                if f.parent != pred_dir:
+                    found.add(f.parent)
+        candidate_dirs = sorted(found)
 
     skip_attributes = (
         str(args.dataset_name or "").lower() == "svg2test"
         or "svg2" in str(gt_path).lower()
     )
 
+    # Check if the run as a whole has lenient scoring (so crashed videos also get 0.0 in lenient)
+    run_has_lenient = (not args.strict_only) and any((d / "semantic_alignment.json").is_file() for d in candidate_dirs)
+
+    def _zero_rows(gt_record: dict, include_lenient: bool):
+        gt_rels = _normalize_graph(gt_record)
+        gt_objects = _normalize_object_labels(gt_record)
+        modes = ["strict"] + (["lenient"] if include_lenient else [])
+        z_rows = []
+        for mode in modes:
+            for threshold in thresholds:
+                z_rows.append({
+                    "criterion": mode,
+                    "tiou": threshold,
+                    "triplet_matched": 0,
+                    "triplet_total": len(gt_rels),
+                    "triplet_recall": 0.0,
+                    "predicate_matched": 0,
+                    "predicate_total": len(gt_rels),
+                    "predicate_recall": 0.0,
+                    "object_accuracy": 0.0,
+                    "object_recall": 0.0,
+                    "attribute_recall": None,
+                })
+        z_meta = {
+            "gt_relations": len(gt_rels),
+            "pred_relations": 0,
+            "gt_objects": len(gt_objects),
+            "pred_objects": 0,
+            "lenient_available": include_lenient,
+            "crashed": True,
+        }
+        return z_rows, z_meta
+
+    seen_video_ids = set()
     for run_dir in candidate_dirs:
         video_id = run_dir.name
         if split_filter_ids is not None and video_id not in split_filter_ids:
@@ -422,6 +467,16 @@ def main():
         if gt_record is None:
             print(f"Skipping {video_id}: no ground-truth record")
             continue
+        seen_video_ids.add(video_id)
+        if not (run_dir / "scenegraph_raw.json").is_file():
+            rows, meta = _zero_rows(gt_record, include_lenient=run_has_lenient)
+            all_results[video_id] = {"meta": meta, "rows": rows}
+            crashed_videos.append(video_id)
+            print_table(
+                rows,
+                f"=== {video_id}  [CRASHED / NO scenegraph_raw.json -> scored as 0] ===",
+            )
+            continue
         rows, meta = evaluate_run_dir(
             run_dir,
             gt_record,
@@ -429,6 +484,7 @@ def main():
             strict_only=args.strict_only,
             skip_attributes=skip_attributes,
         )
+        meta["crashed"] = False
         all_results[video_id] = {"meta": meta, "rows": rows}
         note = ""
         if not args.strict_only and not meta["lenient_available"]:
@@ -440,6 +496,23 @@ def main():
         )
         if not args.strict_only and not meta["lenient_available"]:
             missing_lenient.append(video_id)
+
+    # Also include any target split videos that had no directory at all (score as 0)
+    if split_filter_ids is not None:
+        for missing_vid in sorted(split_filter_ids - seen_video_ids):
+            gt_record = gt_index.get(missing_vid)
+            if gt_record is None:
+                continue
+            rows, meta = _zero_rows(gt_record, include_lenient=run_has_lenient)
+            all_results[missing_vid] = {"meta": meta, "rows": rows}
+            crashed_videos.append(missing_vid)
+            print_table(
+                rows,
+                f"=== {missing_vid}  [MISSING / NOT RUN -> scored as 0] ===",
+            )
+
+    if crashed_videos:
+        print(f"\nNote: {len(crashed_videos)} crashed/missing video(s) counted as 0.0: {', '.join(crashed_videos)}")
 
     if not all_results:
         raise ValueError("No runnable prediction directories found.")
@@ -490,8 +563,27 @@ def main():
         )
 
     output_json = args.output_json or str(pred_dir / "metrics_report.json")
+    judge_model_used = None
+    for bsum in (pred_dir / "batch_summary.json", pred_dir.parent / "batch_summary.json", pred_dir / "pvsg_benchmark_summary.json"):
+        if bsum.is_file():
+            try:
+                jm = json.loads(bsum.read_text(encoding="utf-8")).get("judge_model")
+                if jm:
+                    judge_model_used = jm
+                    break
+            except Exception:
+                pass
     Path(output_json).write_text(
-        json.dumps({"per_video": all_results, "aggregate": agg_rows}, indent=2, ensure_ascii=False),
+        json.dumps(
+            {
+                "judge_model": judge_model_used,
+                "judge_prompt_version": "v1",
+                "per_video": all_results,
+                "aggregate": agg_rows,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
     print(f"\nFull report saved to: {output_json}")
