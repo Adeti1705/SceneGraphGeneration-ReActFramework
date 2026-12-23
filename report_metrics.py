@@ -407,7 +407,7 @@ def main():
 
     # Find ALL video run directories (including crashed ones with error.txt / eval_run.log / trajectory.json
     # that did not produce scenegraph_raw.json) so crashed videos are scored as 0, never skipped.
-    _run_markers = ("scenegraph_raw.json", "error.txt", "eval_run.log", "trajectory.json", "answer_raw.txt")
+    _run_markers = ("scenegraph_raw.json", "error.txt", "eval_run.log", "trajectory.json", "answer_raw.txt", "video_info.json")
     def _is_video_dir(p: Path) -> bool:
         return p.is_dir() and any((p / m).is_file() for m in _run_markers)
 
@@ -517,6 +517,17 @@ def main():
     if not all_results:
         raise ValueError("No runnable prediction directories found.")
 
+    # Check lenient completeness across all non-crashed videos.
+    # Crashed videos count as 0.0 when lenient is complete; if ANY non-crashed video
+    # lacks a judge result, aggregate lenient metrics must be null (n/a).
+    total_videos = len(all_results)
+    non_crashed_total = sum(1 for v in all_results.values() if not v["meta"].get("crashed"))
+    judged_non_crashed = sum(
+        1 for v in all_results.values()
+        if (not v["meta"].get("crashed")) and v["meta"].get("lenient_available")
+    )
+    lenient_complete = (not args.strict_only) and (non_crashed_total > 0) and (judged_non_crashed == non_crashed_total)
+
     # Macro average (mean over videos) per criterion/threshold.
     aggregate = {}
     for video_id, payload in all_results.items():
@@ -526,6 +537,19 @@ def main():
 
     agg_rows = []
     for (criterion, tiou), rows in sorted(aggregate.items()):
+        if criterion == "lenient" and not lenient_complete:
+            agg_rows.append({
+                "criterion": criterion,
+                "tiou": tiou,
+                "videos": total_videos,
+                "triplet_recall": None,
+                "predicate_recall": None,
+                "object_accuracy": None,
+                "object_recall": None,
+                "attribute_recall": None,
+            })
+            continue
+
         def mean(field):
             vals = [r[field] for r in rows if r[field] is not None]
             return sum(vals) / len(vals) if vals else None
@@ -555,12 +579,13 @@ def main():
             f"{fmt(row['object_accuracy']):>8} {fmt(row['object_recall']):>8} {fmt(row['attribute_recall']):>7}"
         )
 
-    if missing_lenient:
-        print(
-            f"\nNote: lenient rows missing for {len(missing_lenient)} video(s) "
-            f"({', '.join(missing_lenient)}). Generate semantic_alignment.json via "
-            f"evaluate_scenegraph.py --pred_dir (one-time judge calls), then rerun this report."
-        )
+    if not args.strict_only and not lenient_complete:
+        print(f"\nlenient: n/a (judged {judged_non_crashed} of {non_crashed_total} videos)")
+        if missing_lenient:
+            print(
+                f"  Missing semantic_alignment.json for {len(missing_lenient)} video(s): "
+                f"{', '.join(missing_lenient)}"
+            )
 
     output_json = args.output_json or str(pred_dir / "metrics_report.json")
     judge_model_used = None
@@ -578,6 +603,9 @@ def main():
             {
                 "judge_model": judge_model_used,
                 "judge_prompt_version": "v1",
+                "lenient_complete": lenient_complete,
+                "lenient_judged_count": judged_non_crashed,
+                "lenient_expected_count": non_crashed_total,
                 "per_video": all_results,
                 "aggregate": agg_rows,
             },

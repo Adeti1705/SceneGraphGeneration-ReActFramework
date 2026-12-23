@@ -1296,15 +1296,19 @@ def main():
             }
 
         if args.lenient_semantic:
-            has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
+            judged_obj = [r for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)]
+            lenient_complete = bool(successful) and (len(judged_obj) == len(successful))
+            summary["lenient_complete"] = lenient_complete
+            summary["lenient_judged_count"] = len(judged_obj)
+            summary["lenient_expected_count"] = len(successful)
             summary["object_lenient"] = {
                 "precision": (
-                    sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
-                    if has_lenient_obj else None
+                    sum(r["evaluation"]["object_lenient"]["precision"] for r in judged_obj) / total
+                    if lenient_complete else None
                 ),
                 "recall": (
-                    sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
-                    if has_lenient_obj else None
+                    sum(r["evaluation"]["object_lenient"]["recall"] for r in judged_obj) / total
+                    if lenient_complete else None
                 ),
             }
             summary["relations_lenient"] = {}
@@ -1314,9 +1318,10 @@ def main():
                     for r in successful
                     if isinstance((r["evaluation"].get("lenient") or {}).get(thresh), dict)
                 ]
+                t_lenient_ok = lenient_complete and (len(valid_t) == len(successful))
                 summary["relations_lenient"][str(thresh)] = {
-                    "precision": (sum(e.get("precision", 0.0) for e in valid_t) / total) if valid_t else None,
-                    "recall": (sum(e.get("recall", 0.0) for e in valid_t) / total) if valid_t else None,
+                    "precision": (sum(e.get("precision", 0.0) for e in valid_t) / total) if t_lenient_ok else None,
+                    "recall": (sum(e.get("recall", 0.0) for e in valid_t) / total) if t_lenient_ok else None,
                 }
 
         (output_dir / "batch_summary.json").write_text(
@@ -1342,6 +1347,8 @@ def main():
                 l_r = _fmt(summary["relations_lenient"][str(thresh)]["recall"])
                 line += f" | Lenient: Precision={l_p}, Recall={l_r}"
             print(line)
+        if args.lenient_semantic and not summary.get("lenient_complete"):
+            print(f"lenient: n/a (judged {summary.get('lenient_judged_count', 0)} of {summary.get('lenient_expected_count', 0)} videos)")
         print("=" * 55)
         print(f"Summary saved to: {output_dir / 'batch_summary.json'}")
 

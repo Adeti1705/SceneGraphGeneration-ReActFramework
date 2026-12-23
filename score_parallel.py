@@ -129,26 +129,33 @@ def load_api_keys(cli_keys: str, model_name: str) -> list[str]:
     )
 
 
-def collect_target_runs(pred_path: Path, target_dataset: str = None) -> list[tuple[str, Path]]:
-    """Finds all video run directories containing scenegraph_raw.json."""
-    targets = []
-    # Check if pred_path is directly a collection of video directories
-    subdirs = [p for p in pred_path.iterdir() if p.is_dir()]
-    has_raw_here = any((p / "scenegraph_raw.json").is_file() for p in subdirs)
+_RUN_MARKERS = ("scenegraph_raw.json", "error.txt", "eval_run.log", "trajectory.json", "answer_raw.txt", "video_info.json")
 
-    if has_raw_here:
+
+def _is_video_dir(p: Path) -> bool:
+    return p.is_dir() and any((p / m).is_file() for m in _RUN_MARKERS)
+
+
+def collect_target_runs(pred_path: Path, target_dataset: str = None) -> list[tuple[str, Path]]:
+    """Finds all video run directories (including crashed ones without scenegraph_raw.json),
+    matching the discovery rule in report_metrics.py."""
+    targets = []
+    subdirs = [p for p in pred_path.iterdir() if p.is_dir()]
+    has_video_dirs_here = any(_is_video_dir(p) for p in subdirs)
+
+    if has_video_dirs_here:
         dname = target_dataset or pred_path.name
         for p in subdirs:
-            if (p / "scenegraph_raw.json").is_file():
+            if _is_video_dir(p):
                 targets.append((dname, p))
     else:
-        # Check for nested dataset directories (vidor, epic_kitchen, ego4d)
+        # Check for nested dataset directories (vidor, epic_kitchen, ego4d, svg2test)
         for ds_dir in subdirs:
             dname = ds_dir.name
             if target_dataset and dname != target_dataset:
                 continue
             for vdir in ds_dir.iterdir():
-                if vdir.is_dir() and (vdir / "scenegraph_raw.json").is_file():
+                if _is_video_dir(vdir):
                     targets.append((dname, vdir))
 
     return sorted(targets, key=lambda x: (x[0], x[1].name))
@@ -173,11 +180,11 @@ def score_single_video_job(job_args):
     eval_file = run_dir / "evaluation.json"
     align_file = run_dir / "semantic_alignment.json"
 
-    # Resume check
+    # Resume check (only skip if lenient alignment actually succeeded, not null)
     if not args_dict["no_resume"] and eval_file.is_file():
         try:
             existing = json.loads(eval_file.read_text(encoding="utf-8"))
-            if "lenient" in existing or "object_lenient" in existing:
+            if isinstance(existing.get("object_lenient"), dict):
                 return {
                     "dataset": dataset_name,
                     "video_id": video_id,
@@ -436,14 +443,15 @@ def main():
     if total > 0:
         strict_obj_p = sum(r["evaluation"].get("object_strict", {}).get("precision", 0.0) for r in successful) / total
         strict_obj_r = sum(r["evaluation"].get("object_strict", {}).get("recall", 0.0) for r in successful) / total
-        has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
+        judged_obj = [r for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)]
+        lenient_complete = bool(successful) and (len(judged_obj) == len(successful))
         lenient_obj_p = (
-            sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
-            if has_lenient_obj else None
+            sum(r["evaluation"]["object_lenient"]["precision"] for r in judged_obj) / total
+            if lenient_complete else None
         )
         lenient_obj_r = (
-            sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)) / total
-            if has_lenient_obj else None
+            sum(r["evaluation"]["object_lenient"]["recall"] for r in judged_obj) / total
+            if lenient_complete else None
         )
 
         print(f"Object Strict : Prec = {_fmt_pct(strict_obj_p)} | Rec = {_fmt_pct(strict_obj_r)}")
@@ -463,8 +471,9 @@ def main():
                 for r in successful
             ]
             valid_l = [e for e in valid_l if isinstance(e, dict)]
-            l_p = (sum(e.get("precision", 0.0) for e in valid_l) / total) if valid_l else None
-            l_r = (sum(e.get("recall", 0.0) for e in valid_l) / total) if valid_l else None
+            t_lenient_ok = lenient_complete and (len(valid_l) == len(successful))
+            l_p = (sum(e.get("precision", 0.0) for e in valid_l) / total) if t_lenient_ok else None
+            l_r = (sum(e.get("recall", 0.0) for e in valid_l) / total) if t_lenient_ok else None
 
             relations_strict[t_str] = {"precision": s_p, "recall": s_r}
             relations_lenient[t_str] = {"precision": l_p, "recall": l_r}
@@ -473,6 +482,9 @@ def main():
             print(f"tIoU >= {t_str} Lenient: Prec = {_fmt_pct(l_p)} | Rec = {_fmt_pct(l_r)}")
             print("-" * 56)
 
+        if not lenient_complete:
+            print(f"lenient: n/a (judged {len(judged_obj)} of {len(successful)} videos)")
+
         summary_file = output_dir / "batch_summary.json"
         summary_file.write_text(
             json.dumps(
@@ -480,6 +492,9 @@ def main():
                     "total_videos": total,
                     "successful_evaluations": n_ok,
                     "crashed_videos": total - n_ok,
+                    "lenient_complete": lenient_complete,
+                    "lenient_judged_count": len(judged_obj),
+                    "lenient_expected_count": len(successful),
                     "judge_model": args.judge_model_name,
                     "elapsed_seconds": elapsed,
                     "object_strict": {"precision": strict_obj_p, "recall": strict_obj_r},

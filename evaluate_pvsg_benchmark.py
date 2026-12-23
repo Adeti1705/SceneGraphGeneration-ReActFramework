@@ -337,12 +337,23 @@ def aggregate_dataset_metrics(results: list, tiou_thresholds: list) -> dict:
     total = len(results)
     successful = [r for r in results if r.get("evaluation")]
     if total == 0:
-        return {"count": 0, "successful_count": 0, "crashed_count": 0}
-    has_lenient_obj = any(isinstance(r["evaluation"].get("object_lenient"), dict) for r in successful)
+        return {
+            "count": 0,
+            "successful_count": 0,
+            "crashed_count": 0,
+            "lenient_complete": False,
+            "lenient_judged_count": 0,
+            "lenient_expected_count": 0,
+        }
+    judged_obj = [r for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict)]
+    lenient_complete = bool(successful) and (len(judged_obj) == len(successful))
     res = {
         "count": total,
         "successful_count": len(successful),
         "crashed_count": total - len(successful),
+        "lenient_complete": lenient_complete,
+        "lenient_judged_count": len(judged_obj),
+        "lenient_expected_count": len(successful),
         "object_strict": {
             "precision": sum(
                 r["evaluation"].get("object_strict", {}).get("precision", 0.0)
@@ -358,15 +369,13 @@ def aggregate_dataset_metrics(results: list, tiou_thresholds: list) -> dict:
         "relations_strict": {},
         "object_lenient": {
             "precision": (
-                sum(r["evaluation"]["object_lenient"]["precision"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict))
-                / total
-                if has_lenient_obj
+                sum(r["evaluation"]["object_lenient"]["precision"] for r in judged_obj) / total
+                if lenient_complete
                 else None
             ),
             "recall": (
-                sum(r["evaluation"]["object_lenient"]["recall"] for r in successful if isinstance(r["evaluation"].get("object_lenient"), dict))
-                / total
-                if has_lenient_obj
+                sum(r["evaluation"]["object_lenient"]["recall"] for r in judged_obj) / total
+                if lenient_complete
                 else None
             ),
         },
@@ -391,15 +400,16 @@ def aggregate_dataset_metrics(results: list, tiou_thresholds: list) -> dict:
             for r in successful
         ]
         valid_lenient = [e for e in lenient_entries if isinstance(e, dict)]
+        t_lenient_ok = lenient_complete and (len(valid_lenient) == len(successful))
         res["relations_lenient"][t_str] = {
             "precision": (
                 sum(e.get("precision", 0.0) for e in valid_lenient) / total
-                if valid_lenient
+                if t_lenient_ok
                 else None
             ),
             "recall": (
                 sum(e.get("recall", 0.0) for e in valid_lenient) / total
-                if valid_lenient
+                if t_lenient_ok
                 else None
             ),
         }
@@ -657,6 +667,11 @@ def main():
                 f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r_str}"
             )
 
+        if not d_metrics.get("lenient_complete"):
+            print(
+                f"  lenient: n/a (judged {d_metrics.get('lenient_judged_count', 0)} of {d_metrics.get('lenient_expected_count', 0)} videos)"
+            )
+
     def _fmt_pct_all(val):
         return "n/a" if val is None else f"{val * 100:.2f}%"
 
@@ -672,6 +687,10 @@ def main():
         l_r_str = _fmt_pct_all((overall_summary.get("relations_lenient") or {}).get(t_str, {}).get("recall"))
         print(
             f"  Rel tIoU>={t}: Strict Recall={s_r:.2f}%, Lenient Recall={l_r_str}"
+        )
+    if not overall_summary.get("lenient_complete"):
+        print(
+            f"  lenient: n/a (judged {overall_summary.get('lenient_judged_count', 0)} of {overall_summary.get('lenient_expected_count', 0)} videos)"
         )
     print(f"========================================================")
     print(f"Full benchmark results saved to: {summary_file}")
