@@ -86,6 +86,17 @@ def parse_args():
         help="Vocabulary mode for prompts: 'none' (strictly open-vocab), 'reference' (soft reference), or 'closed' (strictly constrained). Defaults to 'none' for svg2test and 'reference' for PVSG.",
     )
     p.add_argument("--verbose", action="store_true", help="Print step logs.")
+    # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
+    p.add_argument("--harness_base", action="store_true", help="Turn on the new base: B1 focus fix, B2 reply memory, B3 name mapping, B4 answer guard.")
+    p.add_argument("--no_focus_fix", action="store_true", help="Ablation: new base without B1 (focus fix).")
+    p.add_argument("--no_reply_memory", action="store_true", help="Ablation: new base without B2 (reply memory in the answer prompt).")
+    p.add_argument("--no_name_mapping", action="store_true", help="Ablation: new base without B3 (PVSG name mapping).")
+    p.add_argument("--no_answer_guard", action="store_true", help="Ablation: new base without B4 (remove made-up triplets).")
+    p.add_argument("--output_rules", action="store_true", help="Switch: drop 'others' relations and fix passive direction.")
+    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
+    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
+    p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
+    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan (auto = CLIP if installed, else pixels).")
     return p.parse_args()
 
 
@@ -730,6 +741,13 @@ def evaluate_single_video(
     )
     (run_dir / "answer_raw.txt").write_text(raw_answer, encoding="utf-8")
 
+    # Harness log: switches, focus use, gate refusals, name mapping, guard removals, ledger
+    if getattr(agent, "harness_log", None) is not None:
+        hlog = dict(agent.harness_log)
+        hlog["ledger"] = agent.ledger.to_json() if getattr(agent, "ledger", None) is not None else []
+        hlog["wall_time_s"] = round(elapsed, 1)
+        safe_write_json(run_dir / "harness_log.json", hlog, log_errors=log_errors, video=video_path.stem)
+
     # Save <video_dir>/answer_log.json (never crashes run)
     if getattr(agent, "answer_log", None):
         safe_write_json(run_dir / "answer_log.json", agent.answer_log, log_errors=log_errors, video=video_id)
@@ -1186,6 +1204,16 @@ def main():
         "vocab_mode": vocab_mode,
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
+        "harness_base": args.harness_base,
+        "focus_fix": not args.no_focus_fix,
+        "reply_memory": not args.no_reply_memory,
+        "name_mapping": not args.no_name_mapping,
+        "answer_guard": not args.no_answer_guard,
+        "output_rules": args.output_rules,
+        "frame_select": args.frame_select,
+        "frame_budget": args.frame_budget,
+        "frame_scorer": args.frame_scorer,
+        "scan_features": args.scan_features,
     })
 
     # Collect videos

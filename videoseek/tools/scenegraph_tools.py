@@ -144,6 +144,10 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
         num_frames = max(1, config.get("frame_sampling_factor", 1) * config.get("overview_base", 4))
 
     indices = np.linspace(0, total_frames - 1, num=num_frames, dtype=int)
+    frame_scan = parameters.get("_frame_scan")
+    if frame_scan is not None:
+        from ..harness.frames import select_indices
+        indices = select_indices(frame_scan, vr, 0.0, duration, num_frames, "overview", config)
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 
@@ -231,6 +235,10 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
         )
 
     indices = _sample_indices(vr, start_time, end_time, num_frames)
+    frame_scan = parameters.get("_frame_scan")
+    if frame_scan is not None:
+        from ..harness.frames import select_indices
+        indices = select_indices(frame_scan, vr, start_time, end_time, num_frames, "skim", config)
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 
@@ -313,6 +321,11 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         vr, raw_start, raw_end, max_seconds=max_focus_seconds
     )
     query = parameters.get("query", "Verify precise spatial predicate and contact interaction.")
+    if config.get("scenegraph_focus_fps"):
+        query = (
+            f"{query}\nAlso report, for every action you can see, the first and last sampled timestamp "
+            "where it is visible."
+        )
 
     interval_seconds = max(0.0, end_time - start_time)
     total_slice_frames = max(1, int(interval_seconds * fps) + 1)
@@ -332,6 +345,13 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
             "scenegraph_focus_base", config.get("focus_base", 2)
         )
         num_frames = min(num_frames, total_slice_frames)
+    focus_fps = config.get("scenegraph_focus_fps")
+    if focus_fps:
+        # Harness focus fix (B1): sample the clip at a fixed rate (default 2 fps, so an 8 s clip
+        # gets 16 frames), at least 4 frames, scaled by frame_sampling_factor like the other tools.
+        num_frames = int(math.ceil(interval_seconds * float(focus_fps))) + 1
+        num_frames = max(4, num_frames * int(config.get("frame_sampling_factor", 1)))
+        num_frames = min(num_frames, int(config.get("scenegraph_focus_max_frames", 17)), total_slice_frames)
 
     indices = _sample_indices(vr, start_time, end_time, num_frames)
     frames = [vr[idx].asnumpy() for idx in indices]
@@ -1120,6 +1140,30 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         vocab_lines.append(f"{pred_hdr}: {json.dumps(predicates)}")
     vocab_block = ("\n".join(vocab_lines) + "\n\n") if vocab_lines else "\n"
 
+    ledger = parameters.get("_ledger")
+    harness_block = ""
+    if ledger is not None and parameters.get("_ledger_in_prompt") and ledger.entries:
+        harness_block += (
+            "Reply memory (every triplet the tool replies reported, names mapped to the reference words, "
+            "times merged across all replies; 'seen Nx' = number of replies that mentioned it):\n"
+            f"{ledger.as_prompt_lines()}\n"
+            "Rules for the reply memory: include every triplet of this list that is visually supported, "
+            "with the merged times shown (do not shorten them to the last window). "
+            "Relations reported only once are still valid. Use the reference words exactly as written.\n\n"
+        )
+    if parameters.get("_answer_guard") and ledger is not None:
+        harness_block += (
+            "Only output relations that appear in the observations above. Do not add relations, objects or "
+            "predicates that no observation reported.\n\n"
+        )
+    if parameters.get("_output_rules"):
+        harness_block += (
+            "Output rules:\n"
+            "- Never use the category 'other' or 'others'; if no listed word fits, use the plain name of the thing.\n"
+            "- Direction: the subject is the one doing the action or the thing that rests/is placed; "
+            "write 'adult holding cup', never 'cup held by adult'; write 'cup on table', never 'table under cup'.\n\n"
+        )
+
     clean_prompt = [
         {
             "role": "system",
@@ -1136,6 +1180,7 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
                 f"Video ID: {video_id}\nVideo metadata: {json.dumps(meta)}\n"
                 f"{vocab_block}"
                 f"Observed Video Evidence and Triplets:\n{observations_summary}\n\n"
+                f"{harness_block}"
                 "Construct one comprehensive scene graph. Preserve stable object identities and represent discontinuous intervals as separate spans.\n"
                 f"{objects_directive}\n\n"
                 f"{relations_directive}\n\n"
@@ -1301,6 +1346,23 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
                     "status": [],
                 })
         graph["objects"] = sorted(out_objs, key=lambda x: x.get("object_id", 0))
+
+    if ledger is not None or parameters.get("_output_rules"):
+        from ..harness.ledger import map_and_guard_graph
+        from ..harness.rules import apply_output_rules
+        harness_report = {}
+        if parameters.get("_output_rules"):
+            graph, harness_report["output_rules"] = apply_output_rules(graph)
+        if ledger is not None and (parameters.get("_name_mapping") or parameters.get("_answer_guard")):
+            graph, report = map_and_guard_graph(
+                graph,
+                ledger,
+                map_names=bool(parameters.get("_name_mapping")),
+                guard=bool(parameters.get("_answer_guard")),
+            )
+            harness_report.update(report)
+        if isinstance(answer_log, dict):
+            answer_log["harness"] = harness_report
 
     try:
         raw_graph = _to_open_vocabulary_graph(graph, video_id, meta)

@@ -140,6 +140,19 @@ def parse_args():
         action="store_true",
         help="Force re-running already evaluated videos.",
     )
+
+    # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
+    p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (reference switch).")
+    p.add_argument("--harness_base", action="store_true", help="Turn on the new base: B1 focus fix, B2 reply memory, B3 name mapping, B4 answer guard.")
+    p.add_argument("--no_focus_fix", action="store_true", help="Ablation: new base without B1 (focus fix).")
+    p.add_argument("--no_reply_memory", action="store_true", help="Ablation: new base without B2 (reply memory in the answer prompt).")
+    p.add_argument("--no_name_mapping", action="store_true", help="Ablation: new base without B3 (PVSG name mapping).")
+    p.add_argument("--no_answer_guard", action="store_true", help="Ablation: new base without B4 (remove made-up triplets).")
+    p.add_argument("--output_rules", action="store_true", help="Switch: drop 'others' relations and fix passive direction.")
+    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
+    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
+    p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
+    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan (auto = CLIP if installed, else pixels).")
     return p.parse_args()
 
 
@@ -258,6 +271,15 @@ def run_video_job(job_args):
         cmd.append("--entity_anchored")
     if args_dict.get("vocab_mode"):
         cmd.extend(["--vocab_mode", args_dict["vocab_mode"]])
+    cmd.extend(["--frame_sampling_factor", str(args_dict.get("frame_sampling_factor", 1))])
+    for flag in ("harness_base", "no_focus_fix", "no_reply_memory", "no_name_mapping", "no_answer_guard", "output_rules"):
+        if args_dict.get(flag):
+            cmd.append(f"--{flag}")
+    cmd.extend(["--frame_select", args_dict.get("frame_select") or "uniform"])
+    cmd.extend(["--frame_budget", args_dict.get("frame_budget") or "matched"])
+    cmd.extend(["--scan_features", args_dict.get("scan_features") or "auto"])
+    if args_dict.get("frame_scorer"):
+        cmd.extend(["--frame_scorer", str(args_dict["frame_scorer"])])
     if args_dict.get("verbose"):
         cmd.append("--verbose")
 
@@ -509,8 +531,19 @@ def main():
     all_video_ids = [vpath.stem for _, vids in video_plan.items() for _, vpath in vids]
     run_settings = {
         "max_steps": args.max_steps,
-        "scenegraph_focus_max_seconds": 4.0,
-        "frame_sampling_factor": 1,
+        "scenegraph_focus_max_seconds": 8.0 if (args.harness_base and not args.no_focus_fix) else 4.0,
+        "frame_sampling_factor": args.frame_sampling_factor,
+        "harness_base": bool(args.harness_base),
+        "focus_fix": bool(args.harness_base and not args.no_focus_fix),
+        "reply_memory": bool(args.harness_base and not args.no_reply_memory),
+        "name_mapping": bool(args.harness_base and not args.no_name_mapping),
+        "answer_guard": bool(args.harness_base and not args.no_answer_guard),
+        "output_rules": bool(args.output_rules),
+        "frame_select": args.frame_select,
+        "frame_budget": args.frame_budget,
+        "frame_scorer": args.frame_scorer,
+        "scan_features": args.scan_features,
+        "system_prompt_file_present": (Path(__file__).resolve().parent / "config" / "prompts_scenegraph.yaml").is_file(),
         "tiou_thresholds": args.tiou_thresholds,
         "lenient_semantic": bool(args.lenient_semantic),
         "pure_react": bool(args.pure_react),
