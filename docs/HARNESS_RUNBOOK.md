@@ -49,27 +49,30 @@ python -m tests.test_harness_smoke   # must end with ALL SMOKE TESTS PASSED
 ```
 
 ## Sets
-- **dev** = the 40 interp40 videos (`--gt_file "./datasets/PVSG interp.json" --split interp40`), all experiments
-- **rest of train** = 298 videos, only to train the frame scorer
+- **dev80** = 80 train videos: the 40 interp40 videos + 40 more picked at random (seed 1, no
+  filter) from the rest of train; 40 VidOR, 20 EPIC, 20 Ego4D (`tools/harness/dev80_videos.json`).
+  All agent experiments run here. Make the split file once:
+  `python -m tools.harness.make_split --gt_file "./datasets/PVSG dataset.json" --out "./datasets/PVSG dev80.json"`
+- **rest of train** = 258 videos, only to train the frame scorer (offline)
 - **val** = 62 videos, used ONCE at the end (Exp 5)
 
 Common part of every dev command (call it `COMMON`):
 ```bash
-python evaluate_pvsg_benchmark.py --dataset_root ./datasets --gt_file "./datasets/PVSG interp.json" \
-  --datasets vidor,epic_kitchen,ego4d --split interp40 --model_name agy/gemini-4-hydrogen-low \
+python evaluate_pvsg_benchmark.py --dataset_root ./datasets --gt_file "./datasets/PVSG dev80.json" \
+  --datasets vidor,epic_kitchen,ego4d --split dev80 --model_name agy/gemini-4-hydrogen-low \
   --pure_react --vocab_mode reference --max_steps 10 --num_workers 1 --no_lenient_semantic \
   --output_dir output/dev/<NAME> <FLAGS>
 ```
 After each run, score it the same way as interp40_base (judge `agy/gemini-helium-low`), then:
 ```bash
-python report_metrics.py --pred_dir output/dev/<NAME> --gt_file "./datasets/PVSG interp.json"
+python report_metrics.py --pred_dir output/dev/<NAME> --gt_file "./datasets/PVSG dev80.json"
 ```
 
 ## Experiments (in order)
 | Exp | NAME | FLAGS |
 |---|---|---|
 | 0 | (offline) | see Stage 0 below: no API calls |
-| 1 | `ref` | *(none)*: this branch with Aditi's settings; should be close to interp40_base (lenient 28.1) |
+| 1 | `ref` | *(none)*: this branch with Aditi's settings; on its 40 interp40 videos it should be close to interp40_base (lenient 28.1) |
 | 1 | `base` | `--harness_base` |
 | 1b | `base_no_focus` | `--harness_base --no_focus_fix` |
 | 1b | `base_no_memory_mapping` | `--harness_base --no_reply_memory --no_name_mapping` |
@@ -95,16 +98,20 @@ and strict recall and relation precision do not fall.
 ## Stage 0 (offline, before Exp 4)
 ```bash
 python -m tools.harness.train_frame_scorer --dataset_root ./datasets --gt_file "./datasets/PVSG dataset.json" \
-  --split train --exclude_run output/interp40_base --out output/harness/frame_scorer.json
+  --split train --exclude_run output/dev/ref --out output/harness/frame_scorer.json
 python -m tools.harness.coverage_check --dataset_root ./datasets --gt_file "./datasets/PVSG dataset.json" \
-  --split train --dev_run output/interp40_base --frame_scorer output/harness/frame_scorer.json \
+  --split train --dev_run output/dev/ref --frame_scorer output/harness/frame_scorer.json \
   --budgets 8,16,24,32 --out output/harness/coverage
 ```
 `coverage.md` shows, at equal frame counts, how many human relations get at least one frame,
 split by short/long and start/middle/end third. The learned row is shown on dev only (it was
-trained on the rest). The trainer prints a cross-validated AUC for learned vs busy-only.
+trained on the rest). Run Stage 0 after `output/dev/ref` exists (it gives the 80 dev ids). The trainer prints a cross-validated AUC for learned vs busy-only.
 
 ## Send back
 For every run folder: `run_info.json`, `config_used.json`, `metrics_report.json`, and per video
 `trajectory.json`, `harness_log.json`, `scenegraph_raw.json`, `relation_diagnostics.json`.
 Plus `output/harness/` (coverage, scorer, compare).
+
+## Time (1 worker, about 2 min per video for ref, 3 min for the base)
+ref ~2.7 h, each base run ~4 h on dev80. Exp 1 + 1b: 5 runs, ~19 h. All dev runs (~13): ~50 h
+with 1 worker, ~17 h with 3 workers (`--num_workers 3` with 3 API keys).
