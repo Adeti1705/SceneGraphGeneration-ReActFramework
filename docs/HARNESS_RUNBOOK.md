@@ -1,117 +1,88 @@
-# Harness base + switches: runbook
+# Harness v2: how to run
 
-Branch `claude/harness-switches` (from `301dfbf`). Plan: `notes/harness_plan/harness_plan.pdf`
-in the svg2-implementation repo. Every change is derived from the interp tests (Tests 1-5, Test 4, F3 check).
+Branch `claude/harness-v2`. Why each change was made: `docs/HARNESS_V2_PLAN.md`.
+The old base (`--harness_base`, Exp 1) is on branch `claude/harness-switches`; its flags are gone here.
 
-**Without any new flag, the agent behaves exactly as before** (Aditi's Pure ReAct, reference
-vocabulary, frame factor 1). The new base is turned on with `--harness_base`.
+**Without any new flag the agent is Aditi's agent exactly as before** (Pure ReAct, reference vocabulary, frame factor 1, extraction call after every tool reply). That is the `ref` run.
 
-## What changed
+## Flags
 
-### New base (`--harness_base`)
-| Fix | What it does | Interp evidence |
-|---|---|---|
-| B1 focus fix | step prompt explains when to use focus; a "to verify" list (short actions, no exact time, seen once) is shown to the planner; `answer` is refused **once** while that list is not empty; focus clip up to 8 s at 2 fps; max 3 focus checks per video; never more than `--max_steps` | focus used 0.1 times per video (2% of steps); F0 short relations 30% |
-| B2 reply memory | every tool reply's triplets go into a ledger (times merged over all replies; overview `[0,0]` = no time); the ledger is shown to the answer step | F3: relations said once dropped 32%; early steps dropped 17.5% |
-| B3 name mapping | reply and final names are mapped to PVSG words in code (plural, verb form, word inside, people words); leftovers go to ONE batched model call per video; never maps to `others` | Test 2: 96% / 94% of unsupported predictions are renamings; Test 5: renamed 43 of 150 |
-| B4 answer guard | a final relation that no tool reply described is removed and logged | Test 2: made-up triplets at the answer step. Replay on the 40 dev videos: removes 87 relations, of them 1 of 86 strict hits |
-| B5 engineering | `--frame_sampling_factor` is now a real flag of `evaluate_pvsg_benchmark.py` (it was only in an uncommitted local copy: all earlier runs have `git_dirty: true`); all switches are recorded in `run_info.json` / `config_used.json`; per video `harness_log.json` (focus use, gate refusals, mapping, guard removals, frames, ledger) | run_info of interp40_base / interp40_I3 / val |
-
-Note on `config/prompts_scenegraph.yaml`: the file does not exist, so the system prompt has
-always been empty. That is kept (fair comparison); `system_prompt_file_present` is recorded.
-
-Remove one fix at a time (Exp 1b): `--no_focus_fix`, `--no_reply_memory`, `--no_name_mapping`, `--no_answer_guard`.
-
-### Switches
-| Switch | What it does |
+| Flag | What |
 |---|---|
-| `--entity_anchored` | (existing) catalogue of objects with ids |
-| `--output_rules` | drop relations with `others`; turn passive predicates around (`cup held by adult` -> `adult holding cup`) |
-| `--frame_select scout` | 1 fps scan, busy score = 1 - similarity to neighbours; overview: first + last second, scene middles, peaks; skim: window ends, 3 frames around each peak, a frame at least every 15 s |
-| `--frame_select learned --frame_scorer <json>` | same selection, score from a tiny model trained on train videos minus the 40 dev videos |
-| `--frame_budget matched` (default) / `adaptive` | matched = same frame count as uniform; adaptive = count follows the busy moments (max 2x) |
-| `--scan_features auto/clip/pixels` | CLIP if `open_clip_torch` (or `transformers`+`torch`) is installed, else pixel features; the one used is logged |
-| `--frame_sampling_factor 2` | (reference switch, Exp 3) |
+| `--base_v2` | new base: relation list in each tool reply (no extraction call), time rule, honest focus window |
+| `--time_pad 2` | seconds added on both sides of every final span (with `--base_v2`; `0` = off) |
+| `--static_prior` | S1: spatial/state relations span the whole video |
+| `--spatial_evidence 3` | S2: keep a spatial relation only if reported 3+ times |
+| `--answer_guard` | S3: remove final relations no tool reported |
+| `--focus_check 2` | S4: ≤2 code-chosen one-call checks of doubtful action relations |
+| `--output_rules` | S5: no "others"; passive → active direction |
+| `--entity_anchored` | S6 (existing) |
+| `--frame_select scout` / `learned --frame_scorer <json>` | S7 / S8 (existing); `--frame_budget`, `--scan_features` as before |
+| `--frame_sampling_factor 2` | S9 (existing) |
+| `--predicate_definitions` | S10: relation-word definitions in the skim, focus and answer prompts |
 
-## Files
-- `videoseek/harness/ledger.py`: ledger, name mapping, guard, to-verify list
-- `videoseek/harness/frames.py`: scan + scout / learned selection
-- `videoseek/harness/rules.py`: `--output_rules`
-- `videoseek/scenegraph_agent.py`, `videoseek/tools/scenegraph_tools.py`, `evaluate_scenegraph.py`, `evaluate_pvsg_benchmark.py`: wiring
-- `tools/harness/coverage_check.py` (Stage 0), `train_frame_scorer.py`, `compare_runs.py`
-- `tests/test_harness_smoke.py`: no API calls; run `python -m tests.test_harness_smoke`
+Every setting is saved in `run_info.json` / `config_used.json`. Per video, `harness_log.json` has: relation lists found / missing / fallback calls, focus uses and clipped focus calls, guard removals, `post` (S2 drops, S4 checks with verdicts and new spans, S1 count, time pad), frames sent, the ledger.
 
 ## Setup (once)
+
 ```bash
+git fetch origin
+git checkout claude/harness-v2
 pip install matplotlib            # plots of compare_runs
-pip install open_clip_torch       # optional: CLIP features for the frame scan
-python -m tests.test_harness_smoke   # must end with ALL SMOKE TESTS PASSED
+pip install open_clip_torch       # optional: CLIP features for S7 / S8
+bash scripts/run_harness_v2.sh setup      # makes "datasets/PVSG dev80.json" if missing + smoke test (no API calls)
+```
+The smoke test must end with `ALL SMOKE TESTS PASSED`.
+
+Keep `output/dev/ref` from Exp 1: with no flags this branch runs the same agent, so it stays the reference. Commit before every run: the script refuses to start with uncommitted changes in tracked files (`ALLOW_DIRTY=1` only for a test).
+
+## Runs (in order)
+
+```bash
+# Step A: noise + new base (2 agent runs), then compare
+bash scripts/run_harness_v2.sh ref2 base compare_base
+
+# Step B: switches, each alone on the base
+bash scripts/run_harness_v2.sh s1_static s2_spatial3          # offline replays of the base run: minutes, no calls
+bash scripts/run_harness_v2.sh s3_guard s4_focus2 s5_rules s10_defs s6_anchored s9_factor2
+bash scripts/run_harness_v2.sh stage0 s7_scout s8_learned
+bash scripts/run_harness_v2.sh compare_switches
+
+# Step C: base + every switch that was KEEP
+BEST_FLAGS="--static_prior --focus_check 2" bash scripts/run_harness_v2.sh best compare_best
+
+# Step D: once, on the 62 val videos, against Aditi's scored val run
+BEST_FLAGS="..." REF_VAL=output/<aditi val run folder> bash scripts/run_harness_v2.sh val
 ```
 
-## Sets
-- **dev80** = 80 train videos: the 40 interp40 videos + 40 more picked at random (seed 1, no
-  filter) from the rest of train; 40 VidOR, 20 EPIC, 20 Ego4D (`tools/harness/dev80_videos.json`).
-  All agent experiments run here. Make the split file once:
-  `python -m tools.harness.make_split --gt_file "./datasets/PVSG dataset.json" --out "./datasets/PVSG dev80.json"`
-- **rest of train** = 258 videos, only to train the frame scorer (offline)
-- **val** = 62 videos, used ONCE at the end (Exp 5)
+More workers: `WORKERS=3 bash scripts/run_harness_v2.sh base` (one API key per worker). Model and judge: `MODEL=...`, `JUDGE=...` (defaults `agy/gemini-4-hydrogen-low` and `agy/gemini-helium-low`).
 
-Common part of every dev command (call it `COMMON`):
+What one agent step of the script runs (for example `base`):
 ```bash
 python evaluate_pvsg_benchmark.py --dataset_root ./datasets --gt_file "./datasets/PVSG dev80.json" \
   --datasets vidor,epic_kitchen,ego4d --split dev80 --model_name agy/gemini-4-hydrogen-low \
   --pure_react --vocab_mode reference --max_steps 10 --num_workers 1 --no_lenient_semantic \
-  --output_dir output/dev/<NAME> <FLAGS>
+  --output_dir output/dev/base --base_v2
+python score_parallel.py --pred_dir output/dev/base --gt_file "./datasets/PVSG dev80.json" \
+  --judge_model_name agy/gemini-helium-low --api_keys "$JUDGE_KEYS" --num_workers 1
+python report_metrics.py --pred_dir output/dev/base --gt_file "./datasets/PVSG dev80.json"
 ```
-After each run, score it the same way as interp40_base (judge `agy/gemini-helium-low`), then:
-```bash
-python report_metrics.py --pred_dir output/dev/<NAME> --gt_file "./datasets/PVSG dev80.json"
-```
+`JUDGE_KEYS` defaults to `$NVIDIA_API_KEYS`, else a placeholder: `score_parallel.py` only checks that a key is set, and the agy judge does not use it.
 
-## Experiments (in order)
-| Exp | NAME | FLAGS |
-|---|---|---|
-| 0 | (offline) | see Stage 0 below: no API calls |
-| 1 | `ref` | *(none)*: this branch with Aditi's settings; on its 40 interp40 videos it should be close to interp40_base (lenient 28.1) |
-| 1 | `base` | `--harness_base` |
-| 1b | `base_no_focus` | `--harness_base --no_focus_fix` |
-| 1b | `base_no_memory_mapping` | `--harness_base --no_reply_memory --no_name_mapping` |
-| 1b | `base_no_guard` | `--harness_base --no_answer_guard` |
-| 2 | `base_anchored` | `--harness_base --entity_anchored` |
-| 2 | `base_rules` | `--harness_base --output_rules` |
-| 3 | `base_best` | `--harness_base` + every switch kept in Exp 2 |
-| 4 | `scout` | best so far + `--frame_select scout` |
-| 4 | `learned` | best so far + `--frame_select learned --frame_scorer output/harness/frame_scorer.json` |
-| 4 | `scout_adaptive` | best so far + `--frame_select scout --frame_budget adaptive` |
-| 4 | `factor2` | best so far + `--frame_sampling_factor 2` (more frames, reference point) |
-| 5 | val | best combination ONCE on `--gt_file "./datasets/PVSG dataset.json" --split val` + Aditi's val run as reference |
+An offline replay (`s1_static`, `s2_spatial3`) runs `tools/harness/replay_post.py` on `output/dev/base`, then `report_metrics.py`. These rules only change the final graph after the answer, so the result is exact; the labels do not change, so the saved judge results are reused.
 
-Compare after each experiment (KEEP / DROP is printed):
-```bash
-python -m tools.harness.compare_runs --reference output/dev/ref \
-  --runs output/dev/base output/dev/base_no_focus output/dev/base_no_memory_mapping output/dev/base_no_guard \
-  --out output/harness/compare
-```
-Decision rule: KEEP when the paired lenient Triplet R@0.5 interval (95% bootstrap) is above 0
-and strict recall and relation precision do not fall.
+## Reading the comparison
 
-## Stage 0 (offline, before Exp 4)
-```bash
-python -m tools.harness.train_frame_scorer --dataset_root ./datasets --gt_file "./datasets/PVSG dataset.json" \
-  --split train --exclude_run output/dev/ref --out output/harness/frame_scorer.json
-python -m tools.harness.coverage_check --dataset_root ./datasets --gt_file "./datasets/PVSG dataset.json" \
-  --split train --dev_run output/dev/ref --frame_scorer output/harness/frame_scorer.json \
-  --budgets 8,16,24,32 --out output/harness/coverage
-```
-`coverage.md` shows, at equal frame counts, how many human relations get at least one frame,
-split by short/long and start/middle/end third. The learned row is shown on dev only (it was
-trained on the rest). Run Stage 0 after `output/dev/ref` exists (it gives the 80 dev ids). The trainer prints a cross-validated AUC for learned vs busy-only.
+`output/harness/compare_*/results.md`: one row per run with strict and lenient recall, strict and lenient precision (per-video averages), paired differences with 95% intervals, model calls and extra calls, frames, focus uses, S4 checks, guard and S2 removals, and KEEP / DROP with the reason. Rule: lenient interval above 0; strict recall and both precisions not significantly lower; at most +2 calls per video, or at least 1 lenient point per extra call. Look at `ref2` vs `ref` first: it is the noise level.
+
+## Stage 0 (offline, before S7 / S8)
+
+`bash scripts/run_harness_v2.sh stage0` trains the frame scorer on the 258 non-dev train videos and writes `output/harness/coverage/coverage.md` (how many human relations get at least one frame at 8/16/24/32 frames, split by short/long and start/middle/end third).
 
 ## Send back
-For every run folder: `run_info.json`, `config_used.json`, `metrics_report.json`, and per video
-`trajectory.json`, `harness_log.json`, `scenegraph_raw.json`, `relation_diagnostics.json`.
-Plus `output/harness/` (coverage, scorer, compare).
 
-## Time (1 worker, about 2 min per video for ref, 3 min for the base)
-ref ~2.7 h, each base run ~4 h on dev80. Exp 1 + 1b: 5 runs, ~19 h. All dev runs (~13): ~50 h
-with 1 worker, ~17 h with 3 workers (`--num_workers 3` with 3 API keys).
+Every run folder: `run_info.json`, `config_used.json`, `metrics_report.json`, and per video `trajectory.json`, `harness_log.json`, `answer_log.json`, `scenegraph_raw.json`, `semantic_alignment.json`, `relation_diagnostics.json`. Plus `output/harness/`.
+
+## Time
+
+1 worker, about 1.5–2 min per video (ref took 105 s per video; the new base makes about 9.5 calls instead of 13.25). Step A ~4–5 h, Step B ~16 h (~6 h with 3 workers), Steps C and D ~2 h each.

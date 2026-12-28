@@ -143,12 +143,16 @@ def parse_args():
 
     # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
     p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (reference switch).")
-    p.add_argument("--harness_base", action="store_true", help="Turn on the new base: B1 focus fix, B2 reply memory, B3 name mapping, B4 answer guard.")
-    p.add_argument("--no_focus_fix", action="store_true", help="Ablation: new base without B1 (focus fix).")
-    p.add_argument("--no_reply_memory", action="store_true", help="Ablation: new base without B2 (reply memory in the answer prompt).")
-    p.add_argument("--no_name_mapping", action="store_true", help="Ablation: new base without B3 (PVSG name mapping).")
-    p.add_argument("--no_answer_guard", action="store_true", help="Ablation: new base without B4 (remove made-up triplets).")
-    p.add_argument("--output_rules", action="store_true", help="Switch: drop 'others' relations and fix passive direction.")
+    # New base (docs/HARNESS_V2_PLAN.md): in-reply relation list (no extraction call), time rule, honest focus
+    p.add_argument("--base_v2", action="store_true", help="New base: relation list in each tool reply (no extraction call), time rule, honest focus window.")
+    p.add_argument("--time_pad", type=float, default=2.0, help="Base time rule: widen every final span by this many seconds on both sides (with --base_v2; 0 = off).")
+    # Switches, each tested alone on the new base
+    p.add_argument("--static_prior", action="store_true", help="S1: spatial/state relations (on, next to, wearing, ...) span the whole video.")
+    p.add_argument("--spatial_evidence", type=int, default=0, help="S2: keep a spatial/state relation only if the tool replies reported it at least N times (0 = off; plan: 3).")
+    p.add_argument("--answer_guard", action="store_true", help="S3: remove final relations that no tool reply reported.")
+    p.add_argument("--focus_check", type=int, default=0, help="S4: at most N code-chosen one-call checks of doubtful action relations after the answer (0 = off; plan: 2).")
+    p.add_argument("--output_rules", action="store_true", help="S5: drop 'others' relations and fix passive direction.")
+    p.add_argument("--predicate_definitions", action="store_true", help="S10: short definitions of relation words that get mixed up, in the skim/focus/answer prompts.")
     p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
     p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
     p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
@@ -272,9 +276,12 @@ def run_video_job(job_args):
     if args_dict.get("vocab_mode"):
         cmd.extend(["--vocab_mode", args_dict["vocab_mode"]])
     cmd.extend(["--frame_sampling_factor", str(args_dict.get("frame_sampling_factor", 1))])
-    for flag in ("harness_base", "no_focus_fix", "no_reply_memory", "no_name_mapping", "no_answer_guard", "output_rules"):
+    for flag in ("base_v2", "static_prior", "answer_guard", "output_rules", "predicate_definitions"):
         if args_dict.get(flag):
             cmd.append(f"--{flag}")
+    cmd.extend(["--time_pad", str(args_dict.get("time_pad", 2.0))])
+    cmd.extend(["--spatial_evidence", str(int(args_dict.get("spatial_evidence") or 0))])
+    cmd.extend(["--focus_check", str(int(args_dict.get("focus_check") or 0))])
     cmd.extend(["--frame_select", args_dict.get("frame_select") or "uniform"])
     cmd.extend(["--frame_budget", args_dict.get("frame_budget") or "matched"])
     cmd.extend(["--scan_features", args_dict.get("scan_features") or "auto"])
@@ -531,14 +538,18 @@ def main():
     all_video_ids = [vpath.stem for _, vids in video_plan.items() for _, vpath in vids]
     run_settings = {
         "max_steps": args.max_steps,
-        "scenegraph_focus_max_seconds": 8.0 if (args.harness_base and not args.no_focus_fix) else 4.0,
+        "scenegraph_focus_max_seconds": 4.0,
         "frame_sampling_factor": args.frame_sampling_factor,
-        "harness_base": bool(args.harness_base),
-        "focus_fix": bool(args.harness_base and not args.no_focus_fix),
-        "reply_memory": bool(args.harness_base and not args.no_reply_memory),
-        "name_mapping": bool(args.harness_base and not args.no_name_mapping),
-        "answer_guard": bool(args.harness_base and not args.no_answer_guard),
+        "base_v2": bool(args.base_v2),
+        "reply_relation_list": bool(args.base_v2),
+        "time_pad": float(args.time_pad) if args.base_v2 else 0.0,
+        "honest_focus": bool(args.base_v2),
+        "static_prior": bool(args.static_prior),
+        "spatial_evidence": int(args.spatial_evidence or 0),
+        "answer_guard": bool(args.answer_guard),
+        "focus_check": int(args.focus_check or 0),
         "output_rules": bool(args.output_rules),
+        "predicate_definitions": bool(args.predicate_definitions),
         "frame_select": args.frame_select,
         "frame_budget": args.frame_budget,
         "frame_scorer": args.frame_scorer,
@@ -549,7 +560,7 @@ def main():
         "pure_react": bool(args.pure_react),
         "entity_anchored": bool(args.entity_anchored),
         "vocab_mode": resolved_vocab_mode,
-        "log_reply_triplets": True,
+        "log_reply_triplets": not bool(args.base_v2),
         "num_workers": num_workers,
         "limit_per_dataset": args.limit_per_dataset,
     }
@@ -655,7 +666,9 @@ def main():
     overall_summary["total_elapsed_seconds"] = total_elapsed
     overall_summary["datasets"] = dataset_summaries
     overall_summary["agent_model"] = args.model_name
-    overall_summary["judge_model"] = args.judge_model_name
+    overall_summary["judge_model"] = args.judge_model_name if args.lenient_semantic else None
+    if not args.lenient_semantic:
+        overall_summary["judge_note"] = "no judging in this run; see batch_summary.json / metrics_report.json after score_parallel.py"
 
     summary_file = output_dir / "pvsg_benchmark_summary.json"
     summary_file.write_text(

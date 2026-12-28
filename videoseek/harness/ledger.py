@@ -1,18 +1,19 @@
-"""Reply memory, PVSG name mapping, answer guard and the "to verify" list.
+"""Ledger of what the tool replies reported, used by the harness v2 switches.
 
-Everything here is plain code: no model call, except `resolve_unmapped`, which sends the
-names that code could not map to the agent's own model in ONE batched call per video.
-
-Base fixes (on by default, each can be switched off for the remove-one-fix runs):
-  B2 reply memory : every tool reply's triplets go into a ledger with merged times
-  B3 name mapping : reply / final names are mapped to the closest PVSG word
-  B4 answer guard : a final relation must exist in the ledger, else it is removed
-  B1 support      : `to_verify` lists ledger entries whose time is unknown or short
+Plain code, no model call. The ledger collects every reply triplet (from the in-reply
+RELATIONS: list with --base_v2, or from Aditi's logging-only extraction call), with merged times
+and the number of mentions. It is used to:
+  S2 spatial evidence : count how often a spatial relation was reported (post.py)
+  S3 answer guard     : remove final relations that no tool reply reported (map_and_guard_graph)
+  S4 focus checks     : find doubtful action relations (reported once) (focus_check.py)
+Names are only MATCHED here (spelling, plural, verb form, people words: VocabMapper). The output
+is never renamed: the old name mapping (B3) and its batched model call were removed, since
+98-99% of final words were already PVSG words on dev80 and renaming changed 0.01 objects per video.
+The old reply memory (B2) and "to verify" list (B1) were removed as well (see docs/HARNESS_V2_PLAN.md).
 """
 from __future__ import annotations
 
 import difflib
-import json
 import re
 from dataclasses import dataclass, field
 
@@ -89,8 +90,7 @@ class VocabMapper:
     """Maps free names to a closed word list (PVSG objects or predicates).
 
     Order: exact -> singular -> whole vocab word inside the name (longest first) -> head noun
-    (last word) -> close spelling (difflib >= 0.88). What is left is resolved by one batched
-    model call (`resolve_unmapped`) or stays unmapped (the free name is kept).
+    (last word) -> close spelling (difflib >= 0.88). What is left stays unmapped (the free name).
     """
 
     def __init__(self, vocab, kind: str):
@@ -101,7 +101,6 @@ class VocabMapper:
         self.vocab_set = set(self.vocab)
         self.by_len = sorted(self.vocab, key=len, reverse=True)
         self.cache: dict[str, str | None] = {}
-        self.model_resolved: dict[str, str | None] = {}
 
     def enabled(self) -> bool:
         return bool(self.vocab)
@@ -139,28 +138,8 @@ class VocabMapper:
         if name in self.cache:
             return self.cache[name]
         out = self._code_map(name)
-        if out is None and name in self.model_resolved:
-            out = self.model_resolved[name]
         self.cache[name] = out
         return out
-
-    def unmapped(self, names) -> list[str]:
-        out = []
-        for n in names:
-            key = norm_text(n) if self.kind == "object" else re.sub(r"[_\-\s]+", " ", str(n or "")).strip().lower()
-            if key and self._code_map(key) is None and key not in self.model_resolved and key not in out:
-                out.append(key)
-        return out
-
-    def set_model_answers(self, answers: dict):
-        for k, v in (answers or {}).items():
-            k = str(k).strip().lower()
-            v = None if v in (None, "", "none", "null") else str(v).strip().lower()
-            if v is not None and v not in self.vocab_set:
-                v = self._code_map(v)  # only accept words of the list
-            self.model_resolved[k] = v
-            self.cache.pop(k, None)
-
 
 @dataclass
 class Entry:
@@ -198,7 +177,7 @@ def merge_spans(spans, gap=1.5):
 
 
 class Ledger:
-    """The running list of everything the tool replies described (B2)."""
+    """The running list of everything the tool replies described."""
 
     def __init__(self, obj_vocab=None, pred_vocab=None, duration: float = 0.0, map_names: bool = True):
         self.duration = float(duration or 0.0)
@@ -252,73 +231,7 @@ class Ledger:
             else:
                 e.time_source.add("none")
 
-    # ---------------- B3: one batched call for names code could not map
-    def unmapped_names(self):
-        objs, preds = [], []
-        for e in self.entries.values():
-            for s, p, o in e.raw:
-                objs += [s, o]
-                preds.append(p)
-        return self.objects.unmapped(objs), self.predicates.unmapped(preds)
-
-    def remap_all(self):
-        """Re-key entries after new model answers (names may now map to PVSG words)."""
-        old = list(self.entries.values())
-        self.entries = {}
-        for e in old:
-            for s, p, o in e.raw or {(e.subject, e.predicate, e.object)}:
-                k = (self.word(s, "object"), self.word(p, "predicate"), self.word(o, "object"))
-                n = self.entries.setdefault(k, Entry(*k))
-                n.raw.add((s, p, o))
-            n.spans += e.spans; n.rough += e.rough; n.steps += e.steps; n.tools += e.tools
-            n.windows += e.windows; n.time_source |= e.time_source
-
     # ---------------- outputs
-    def as_prompt_lines(self, limit=400) -> str:
-        rows = []
-        for e in sorted(self.entries.values(), key=lambda x: (min(x.steps) if x.steps else 0, x.key)):
-            if e.spans:
-                sp = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in merge_spans(e.spans))
-            elif e.rough:
-                sp = "no exact time, seen within " + ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in merge_spans(e.rough))
-            else:
-                sp = "time unknown"
-            rows.append(f"- {e.subject} | {e.predicate} | {e.object} | {sp} | seen {len(e.steps)}x ({', '.join(sorted(set(e.tools)))})")
-        return "\n".join(rows[:limit])
-
-    def to_verify(self, max_items=3, short_seconds=6.0):
-        """B1: entries worth a focus call: action with unknown time, short action, action seen once.
-
-        Entries already inside a focus window are skipped. Each item gets a focus window <= 8 s."""
-        cand = []
-        for e in self.entries.values():
-            if e.predicate in STATIC_PREDICATES:
-                continue
-            spans = merge_spans(e.spans)
-            where = spans or merge_spans(e.rough) or merge_spans(e.windows)
-            if where and any(_overlap(sp, fw) for sp in where for fw in self.focus_windows):
-                continue
-            if "focus" in e.tools:
-                continue
-            if not spans:
-                if not where:
-                    continue  # no idea where: nothing to focus on
-                w = where[0]
-                if w[1] - w[0] >= 0.9 * max(self.duration, 1e-6):
-                    continue  # only "somewhere in the video": focus cannot help
-                reason, prio, centre = f"no exact time (seen within {w[0]:.1f}-{w[1]:.1f}s)", 0, (w[0] + w[1]) / 2
-            elif e.total_seconds() < short_seconds:
-                reason, prio, centre = "short action: check start/end", 1, (spans[0][0] + spans[0][1]) / 2
-            elif len(e.steps) == 1:
-                reason, prio, centre = "seen only once", 2, (spans[0][0] + spans[0][1]) / 2
-            else:
-                continue
-            a = max(0.0, centre - 4.0)
-            b = min(self.duration or centre + 4.0, a + 8.0)
-            cand.append((prio, e.key, reason, [round(a, 1), round(b, 1)]))
-        cand.sort(key=lambda x: (x[0], x[3][0]))
-        return [{"triplet": list(k), "reason": r, "window": w} for _, k, r, w in cand[:max_items]]
-
     def to_json(self):
         return [
             {"subject": e.subject, "predicate": e.predicate, "object": e.object,
@@ -334,7 +247,7 @@ def _overlap(a, b):
     return min(a[1], b[1]) - max(a[0], b[0]) > 0
 
 
-# ---------------- B3 + B4 applied to the final graph
+# ---------------- S3 answer guard applied to the final graph (map_names is always False in v2)
 def map_and_guard_graph(graph: dict, ledger: Ledger, map_names=True, guard=True):
     """Rename final objects/predicates to PVSG words (B3) and remove relations no reply
     described (B4). Returns (graph, report). Safety: the guard is skipped when the ledger is
@@ -383,35 +296,3 @@ def map_and_guard_graph(graph: dict, ledger: Ledger, map_names=True, guard=True)
     report["guard_removed"] = removed
     graph["relations_seconds"] = kept
     return graph, report
-
-
-def resolve_unmapped(ledger: Ledger, config: dict, call_llm_api, get_message_content) -> dict:
-    """One batched call (agent's own model) for names code could not map (B3)."""
-    objs, preds = ledger.unmapped_names()
-    if not objs and not preds:
-        return {"called": False}
-    msg = (
-        "Map each free name to the single closest word of the given list, or null if none fits "
-        "the same thing. Do not guess loosely related words. Never answer 'others'.\n"
-        f"Object list: {json.dumps(ledger.objects.vocab)}\n"
-        f"Predicate list: {json.dumps(ledger.predicates.vocab)}\n"
-        f"Object names: {json.dumps(objs)}\nPredicate names: {json.dumps(preds)}\n"
-        'Return JSON only: {"objects": {"name": "word or null"}, "predicates": {"name": "word or null"}}'
-    )
-    try:
-        resp = call_llm_api(
-            messages=[{"role": "user", "content": msg}],
-            model_name=config["model_name"], api_base=config["api_base"], api_key=config["api_key"],
-            api_version=config.get("api_version"), max_tokens=min(config.get("max_tokens", 2048), 2048),
-            reasoning_effort=config.get("reasoning_effort"), seed=config.get("seed", 42),
-            temperature=0.0, return_json=True, _purpose="name_mapping",
-        )
-        text = get_message_content(resp) or ""
-        a, b = text.find("{"), text.rfind("}")
-        data = json.loads(text[a:b + 1]) if a != -1 and b > a else {}
-        ledger.objects.set_model_answers(data.get("objects", {}))
-        ledger.predicates.set_model_answers(data.get("predicates", {}))
-        ledger.remap_all()
-        return {"called": True, "objects": data.get("objects", {}), "predicates": data.get("predicates", {})}
-    except Exception as exc:  # mapping is best-effort
-        return {"called": True, "error": str(exc)}

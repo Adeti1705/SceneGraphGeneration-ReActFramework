@@ -87,12 +87,16 @@ def parse_args():
     )
     p.add_argument("--verbose", action="store_true", help="Print step logs.")
     # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
-    p.add_argument("--harness_base", action="store_true", help="Turn on the new base: B1 focus fix, B2 reply memory, B3 name mapping, B4 answer guard.")
-    p.add_argument("--no_focus_fix", action="store_true", help="Ablation: new base without B1 (focus fix).")
-    p.add_argument("--no_reply_memory", action="store_true", help="Ablation: new base without B2 (reply memory in the answer prompt).")
-    p.add_argument("--no_name_mapping", action="store_true", help="Ablation: new base without B3 (PVSG name mapping).")
-    p.add_argument("--no_answer_guard", action="store_true", help="Ablation: new base without B4 (remove made-up triplets).")
-    p.add_argument("--output_rules", action="store_true", help="Switch: drop 'others' relations and fix passive direction.")
+    # New base (docs/HARNESS_V2_PLAN.md): in-reply relation list (no extraction call), time rule, honest focus
+    p.add_argument("--base_v2", action="store_true", help="New base: relation list in each tool reply (no extraction call), time rule, honest focus window.")
+    p.add_argument("--time_pad", type=float, default=2.0, help="Base time rule: widen every final span by this many seconds on both sides (with --base_v2; 0 = off).")
+    # Switches, each tested alone on the new base
+    p.add_argument("--static_prior", action="store_true", help="S1: spatial/state relations (on, next to, wearing, ...) span the whole video.")
+    p.add_argument("--spatial_evidence", type=int, default=0, help="S2: keep a spatial/state relation only if the tool replies reported it at least N times (0 = off; plan: 3).")
+    p.add_argument("--answer_guard", action="store_true", help="S3: remove final relations that no tool reply reported.")
+    p.add_argument("--focus_check", type=int, default=0, help="S4: at most N code-chosen one-call checks of doubtful action relations after the answer (0 = off; plan: 2).")
+    p.add_argument("--output_rules", action="store_true", help="S5: drop 'others' relations and fix passive direction.")
+    p.add_argument("--predicate_definitions", action="store_true", help="S10: short definitions of relation words that get mixed up, in the skim/focus/answer prompts.")
     p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
     p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
     p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
@@ -1204,12 +1208,14 @@ def main():
         "vocab_mode": vocab_mode,
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
-        "harness_base": args.harness_base,
-        "focus_fix": not args.no_focus_fix,
-        "reply_memory": not args.no_reply_memory,
-        "name_mapping": not args.no_name_mapping,
-        "answer_guard": not args.no_answer_guard,
+        "base_v2": args.base_v2,
+        "time_pad": args.time_pad,
+        "static_prior": args.static_prior,
+        "spatial_evidence": args.spatial_evidence,
+        "answer_guard": args.answer_guard,
+        "focus_check": args.focus_check,
         "output_rules": args.output_rules,
+        "predicate_definitions": args.predicate_definitions,
         "frame_select": args.frame_select,
         "frame_budget": args.frame_budget,
         "frame_scorer": args.frame_scorer,

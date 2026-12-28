@@ -57,12 +57,28 @@ def get_git_info(repo_dir: Optional[Path] = None) -> tuple[Optional[str], Option
     except Exception:
         pass
     try:
-        r = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=5)
+        # Only changes to tracked files count. Untracked files (the output/ run folders, datasets)
+        # made every earlier run read git_dirty: true, so the flag said nothing.
+        r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=cwd,
+                           capture_output=True, text=True, timeout=5)
         if r.returncode == 0:
             dirty = bool(r.stdout.strip())
     except Exception:
         pass
     return commit, dirty
+
+
+def get_git_dirty_files(repo_dir: Optional[Path] = None) -> list:
+    """Tracked files with uncommitted changes (recorded in run_info.json)."""
+    cwd = str(repo_dir or Path(__file__).resolve().parent.parent)
+    try:
+        r = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=cwd,
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            return [line[3:] for line in r.stdout.splitlines() if line.strip()]
+    except Exception:
+        pass
+    return []
 
 
 def infer_provider(model_name: Optional[str], api_base: Optional[str]) -> Optional[str]:
@@ -263,6 +279,7 @@ def build_run_info(
         "finished_at": finished_at,
         "git_commit": git_commit,
         "git_dirty": git_dirty,
+        "git_dirty_files": get_git_dirty_files(),
         "command_line": " ".join(sys.argv),
         "agent_mode": agent_mode,
         "dataset": dataset,

@@ -102,21 +102,30 @@ class SceneGraphAgent(BaseAgent):
         self.log_errors: List[dict] = []
         self.forced_answer_last_step: bool = False
 
-        # ---- Harness base (B1-B4) and switches. Off unless --harness_base is given, so the
-        # agent behaves exactly like before for reference runs.
-        self.harness_base = bool(config.get("harness_base", False))
-        self.focus_fix = self.harness_base and bool(config.get("focus_fix", True))
-        self.reply_memory = self.harness_base and bool(config.get("reply_memory", True))
-        self.name_mapping = self.harness_base and bool(config.get("name_mapping", True))
-        self.answer_guard = self.harness_base and bool(config.get("answer_guard", True))
-        self.output_rules = bool(config.get("output_rules", False))
-        self.frame_select = (config.get("frame_select") or "uniform").strip().lower()
-        if self.focus_fix:
-            self.config["scenegraph_focus_max_seconds"] = float(config.get("harness_focus_max_seconds", 8.0))
-            self.config.setdefault("scenegraph_focus_fps", 2.0)
-        self.max_focus_checks = int(config.get("harness_max_focus_checks", 3))
-        if self.harness_base or self.answer_guard:
-            self.config["log_reply_triplets"] = True  # ledger needs the reply triplets
+        # ---- Harness v2: new base and switches (docs/HARNESS_V2_PLAN.md). Everything is off unless
+        # a flag is given, so a run without flags is Aditi's agent exactly as before (the ref run).
+        self.base_v2 = bool(config.get("base_v2", False))
+        # base fix 1: tool replies end with a RELATIONS: list read by code (no extraction call)
+        self.reply_relation_list = self.base_v2 and bool(config.get("reply_relation_list", True))
+        # base fix 2: widen every final span by this many seconds (0 = off)
+        self.time_pad = float(config.get("time_pad", 2.0) if self.base_v2 else 0.0)
+        # base fix 3: focus replies say which seconds were really looked at
+        self.honest_focus = self.base_v2 and bool(config.get("honest_focus", True))
+        # switches
+        self.static_prior = bool(config.get("static_prior", False))            # S1
+        self.spatial_evidence = int(config.get("spatial_evidence", 0) or 0)    # S2 (0 = off)
+        self.answer_guard = bool(config.get("answer_guard", False))            # S3
+        self.focus_check = int(config.get("focus_check", 0) or 0)              # S4 (0 = off)
+        self.output_rules = bool(config.get("output_rules", False))            # S5
+        self.predicate_definitions = bool(config.get("predicate_definitions", False))  # S10
+        self.frame_select = (config.get("frame_select") or "uniform").strip().lower()  # S7 / S8
+        if self.reply_relation_list:
+            self.config["reply_relation_list"] = True
+            self.config["log_reply_triplets"] = False  # the separate extraction call is not needed
+        if self.honest_focus:
+            self.config["honest_focus"] = True
+        if self.predicate_definitions:
+            self.config["predicate_definitions"] = True
         self.frame_scan = None
         if self.frame_select in ("scout", "learned"):
             from .harness.frames import scan_video
@@ -132,7 +141,9 @@ class SceneGraphAgent(BaseAgent):
             self.config.get("scenegraph_object_categories", {})
         )
         preds = [] if vocab_mode == "none" else list(self.config.get("scenegraph_predicates", []) or [])
-        return Ledger(objs, preds, duration=self.duration, map_names=self.name_mapping)
+        # map_names=True only MATCHES final relations to the tool reports (spelling, plural, verb
+        # form); it never renames the output and makes no model call.
+        return Ledger(objs, preds, duration=self.duration, map_names=True)
 
     def reset(self):
         super().reset()
@@ -144,26 +155,31 @@ class SceneGraphAgent(BaseAgent):
         self.ledger = self._new_ledger()
         self.harness_log = {
             "settings": {
-                "harness_base": self.harness_base,
-                "focus_fix": self.focus_fix,
-                "reply_memory": self.reply_memory,
-                "name_mapping": self.name_mapping,
+                "base_v2": self.base_v2,
+                "reply_relation_list": self.reply_relation_list,
+                "time_pad": self.time_pad,
+                "honest_focus": self.honest_focus,
+                "static_prior": self.static_prior,
+                "spatial_evidence": self.spatial_evidence,
                 "answer_guard": self.answer_guard,
+                "focus_check": self.focus_check,
                 "output_rules": self.output_rules,
                 "entity_anchored": self.entity_anchored,
+                "predicate_definitions": self.predicate_definitions,
                 "frame_select": self.frame_select,
                 "frame_budget": self.config.get("frame_budget", "matched"),
                 "frame_sampling_factor": self.config.get("frame_sampling_factor", 1),
                 "focus_max_seconds": self.config.get("scenegraph_focus_max_seconds", 4.0),
+                "log_reply_triplets": bool(self.config.get("log_reply_triplets", True)),
                 "system_prompt_chars": len(self.system_prompt_template or ""),
             },
-            "focus_checks": 0,
-            "answer_gate_refusals": [],
-            "focus_limit_refusals": 0,
-            "to_verify_shown": [],
-            "name_mapping_call": None,
+            "focus_uses": 0,
+            "focus_clipped": 0,
+            "relation_list": {"found": 0, "missing": 0, "fallback_extract_calls": 0, "triplets": 0},
             "answer_guard": None,
+            "post": None,
             "frames_sent": 0,
+            "frames_sent_focus_checks": 0,
             "frame_scan": (self.frame_scan or {}).get("summary") if self.frame_scan else None,
         }
 
@@ -312,66 +328,32 @@ class SceneGraphAgent(BaseAgent):
             thought = "Fallback: no valid tool call was extracted, so finalize from the available observations."
         return action, thought
 
-    # ------------------------------------------------------------------ B1 focus fix
-    def _focus_fix_step_instruction(self, step: int) -> str:
-        focus_max = float(self.config.get("scenegraph_focus_max_seconds", 8.0))
-        left = max(0, self.max_focus_checks - self.harness_log["focus_checks"])
-        lines = [
-            f"Step [{step + 1} / {self.max_steps}]: Video duration is {self.duration:.1f}s. Review all observations gathered so far.",
-            "Plan your next step using ReAct reasoning.",
-            "Format your response as:",
-            "THOUGHT: <1-2 sentences on what you have observed and what gap needs to be explored next>",
-            "ACTION: tool_call('<tool_name>', param1=val1, ...)",
-            "",
-            "Available actions:",
-            "- tool_call('overview')  [inventory all entities and major phases]",
-            f"- tool_call('skim', start_time=<float>, end_time=<float>, query='<string>')  [interval > 4s, within 0.0s to {self.duration:.1f}s]",
-            f"- tool_call('focus', start_time=<float>, end_time=<float>, query='<string>')  [clip <= {focus_max:.0f}s, 2 frames per second; "
-            "use it to confirm short actions (picking, putting, opening, touching, ...) and their exact start and end times; "
-            f"{left} focus check(s) left]",
-            "- tool_call('answer')  [call when the whole video is covered and the 'to verify' list below is empty or checked]",
-            "Short actions are often missed by skim and their times are often wrong; the very first and last seconds of the video also need coverage.",
-        ]
-        todo = self.ledger.to_verify(max_items=3) if (self.ledger is not None and left > 0) else []
-        if todo:
-            self.harness_log["to_verify_shown"].append({"step": step + 1, "items": todo})
-            lines.append("")
-            lines.append("To verify (from the tool replies so far; good targets for focus):")
-            for t in todo:
-                s, p, o = t["triplet"]
-                lines.append(f"- {s} {p} {o}: {t['reason']}; suggested window {t['window'][0]:.1f}s to {t['window'][1]:.1f}s")
-        lines.append("Output EXACTLY ONE ACTION.")
-        return "\n".join(lines)
-
-    def _focus_fix_gate(self, step: int, action: Action):
-        """Return a refusal message, or None to let the action run.
-
-        - answer is refused ONCE per video when items are still to verify, focus checks are
-          left, and at least two steps remain before the forced answer.
-        - focus beyond the per-video limit is refused (cost cap)."""
-        name = action.function_name
-        if name == "focus" and self.harness_log["focus_checks"] >= self.max_focus_checks:
-            self.harness_log["focus_limit_refusals"] += 1
-            return (
-                f"Focus limit reached ({self.max_focus_checks} checks per video). "
-                "Call skim for an uncovered interval or call answer."
-            )
-        if name != "answer" or self.harness_log["answer_gate_refusals"]:
-            return None
-        if self.harness_log["focus_checks"] >= self.max_focus_checks or step >= self.max_steps - 2:
-            return None
-        todo = self.ledger.to_verify(max_items=3) if self.ledger is not None else []
-        if not todo:
-            return None
-        self.harness_log["answer_gate_refusals"].append({"step": step + 1, "items": todo})
-        items = "\n".join(
-            f"- {t['triplet'][0]} {t['triplet'][1]} {t['triplet'][2]}: {t['reason']}; window {t['window'][0]:.1f}s to {t['window'][1]:.1f}s"
-            for t in todo
+    # ------------------------------------------------------------------ harness v2 helpers
+    def _postprocess(self, graph):
+        """Final-graph rules (S2, S4, S1, base time rule). Called by the answer tool."""
+        from .harness.post import postprocess_graph
+        checker = None
+        if self.focus_check > 0:
+            from .harness.focus_check import FocusChecker
+            checker = FocusChecker(self.vr, self.config, call_llm_api, get_message_content,
+                                   max_checks=self.focus_check, duration=self.duration)
+        graph, report = postprocess_graph(
+            graph, self.ledger, duration=self.duration, time_pad=self.time_pad,
+            static_prior=self.static_prior, spatial_min=self.spatial_evidence, checker=checker,
         )
-        return (
-            "Not yet: these relations are still unverified (unknown or short times). "
-            "Check the most important one with focus first, then answer.\n" + items
-        )
+        if checker is not None:
+            self.harness_log["frames_sent_focus_checks"] = checker.frames_sent
+        self.harness_log["post"] = report
+        return graph, report
+
+    def _focus_hint(self) -> str:
+        if self.honest_focus:
+            m = float(self.config.get("scenegraph_focus_max_seconds", 4.0))
+            return f"[short clip <= {m:.0f}s; a longer window is cut to its first {m:.0f}s]"
+        return "[short clip <= 4s]"
+
+    def _needs_post(self) -> bool:
+        return bool(self.time_pad > 0 or self.static_prior or self.spatial_evidence > 0 or self.focus_check > 0)
 
     def __scheduled_action(self, step: int) -> Action | None:
         if self.pure_react:
@@ -429,11 +411,11 @@ class SceneGraphAgent(BaseAgent):
                 "predicates": self.config.get("scenegraph_predicates", []),
                 "anchored_objects": self.anchored_objects if self.entity_anchored else None,
                 "_answer_log": answer_log,
-                "_ledger": self.ledger if (self.reply_memory or self.name_mapping or self.answer_guard) else None,
-                "_ledger_in_prompt": self.reply_memory,
-                "_name_mapping": self.name_mapping,
+                "_ledger": self.ledger if self.answer_guard else None,
+                "_name_mapping": False,
                 "_answer_guard": self.answer_guard,
                 "_output_rules": self.output_rules,
+                "_postprocess": self._postprocess if self._needs_post() else None,
             }
         else:
             parameters.update({"vr": self.vr, "subtitles": self.subtitles, "_log_meta": log_meta})
@@ -483,8 +465,6 @@ class SceneGraphAgent(BaseAgent):
                             f"Step [{step + 1} / {self.max_steps}] FINAL STEP: "
                             "You have reached the maximum step limit. Consolidate all prior visual observations and call `answer` now to construct the complete spatio-temporal scene graph."
                         )
-                    elif self.focus_fix:
-                        step_instruction = self._focus_fix_step_instruction(step)
                     else:
                         step_instruction = (
                             f"Step [{step + 1} / {self.max_steps}]: "
@@ -496,7 +476,7 @@ class SceneGraphAgent(BaseAgent):
                             "Available actions:\n"
                             "- tool_call('overview')  [inventory all entities and major phases]\n"
                             f"- tool_call('skim', start_time=<float>, end_time=<float>, query='<string>')  [interval > 4s, within 0.0s to {self.duration:.1f}s]\n"
-                            f"- tool_call('focus', start_time=<float>, end_time=<float>, query='<string>')  [short clip <= 4s]\n"
+                            f"- tool_call('focus', start_time=<float>, end_time=<float>, query='<string>')  {self._focus_hint()}\n"
                             "- tool_call('answer')  [call as soon as you have gathered sufficient visual evidence to submit the final Scene Graph]\n"
                             "Output EXACTLY ONE ACTION."
                         )
@@ -584,24 +564,6 @@ class SceneGraphAgent(BaseAgent):
                         actions = [action]
                         step_forced = True
 
-                if self.focus_fix and not step_forced and actions:
-                    refusal = self._focus_fix_gate(step, actions[0])
-                    if refusal is not None:
-                        # The gate refuses this action: no tool runs, the planner gets the reason.
-                        self.messages.append({"role": "user", "content": refusal})
-                        if self.verbose:
-                            print(f"[STEP {step+1} / {self.max_steps}] HARNESS GATE\n{refusal}\n" + "-"*40)
-                        self.trajectory_steps.append(
-                            TrajectoryStep(
-                                step_id=step + 1,
-                                thought=thought,
-                                action=actions[0],
-                                observation=Observation(action=actions[0], outcome=refusal),
-                                extra={"forced": False, "harness_refused": True, "model_calls": drain_recorded_calls()},
-                            )
-                        )
-                        continue
-
                 if self.verbose:
                     print(f"[STEP {step+1} / {self.max_steps}] ACTIONS\n{[str(a) for a in actions]}\n" + "-"*40)
 
@@ -621,11 +583,6 @@ class SceneGraphAgent(BaseAgent):
                 for action in actions:
                     tool_log_meta = {}
                     ans_log = {} if action.function_name == "answer" else None
-                    if action.function_name == "answer" and self.name_mapping and self.ledger is not None:
-                        from .harness.ledger import resolve_unmapped
-                        self.harness_log["name_mapping_call"] = resolve_unmapped(
-                            self.ledger, self.config, call_llm_api, get_message_content
-                        )
                     try:
                         outcome = self.__exec_action(action, log_meta=tool_log_meta, answer_log=ans_log)
                     except Exception as e:
@@ -637,6 +594,19 @@ class SceneGraphAgent(BaseAgent):
                         self.answer_log = ans_log
                         if step_forced and step == self.max_steps - 1:
                             self.forced_answer_last_step = True
+
+                    # Base fix 1: read the RELATIONS: list at the end of the tool reply and cut it out
+                    # of the text the planner and the answer step see (they get the same prose as before).
+                    list_triplets, list_found = None, False
+                    if self.reply_relation_list and action.function_name in ("overview", "skim", "focus") and isinstance(outcome, str):
+                        from .harness.reply_list import split_relation_list
+                        prose, list_triplets, list_found = split_relation_list(outcome)
+                        if list_found:
+                            outcome = prose
+                            self.harness_log["relation_list"]["found"] += 1
+                            self.harness_log["relation_list"]["triplets"] += len(list_triplets)
+                        else:
+                            self.harness_log["relation_list"]["missing"] += 1
 
                     if self.verbose:
                         print(f"[STEP {step+1} / {self.max_steps}] OBSERVATION\n{outcome}\n" + "-"*40)
@@ -699,18 +669,29 @@ class SceneGraphAgent(BaseAgent):
                         catalog_after = copy.deepcopy(self.anchored_objects)
                         catalog_added_ids = []
 
-                    # Optional logging-only triplet extraction (never added to self.messages)
+                    # Reply triplets: from the in-reply list (base v2), else from the logging-only
+                    # extraction call (Aditi's setting; also the fallback when a reply has no list).
                     reply_triplets = None
-                    if action.function_name in ("overview", "skim", "focus") and self.config.get("log_reply_triplets", True):
-                        try:
-                            from .tools.scenegraph_tools import extract_reply_triplets
-                            reply_triplets = extract_reply_triplets(outcome, self.config)
-                        except Exception as log_exc:
-                            self.log_errors.append({
-                                "video": self.video_id,
-                                "step": step + 1,
-                                "message": f"extract_reply_triplets failed: {log_exc}",
-                            })
+                    triplet_source = None
+                    if action.function_name in ("overview", "skim", "focus"):
+                        need_call = self.config.get("log_reply_triplets", True)
+                        if self.reply_relation_list:
+                            if list_found:
+                                reply_triplets, triplet_source = list_triplets, "reply_list"
+                            need_call = (not list_found) and isinstance(outcome, str) and len(outcome.strip()) > 80
+                        if need_call:
+                            try:
+                                from .tools.scenegraph_tools import extract_reply_triplets
+                                reply_triplets = extract_reply_triplets(outcome, self.config)
+                                triplet_source = "extract_call"
+                                if self.reply_relation_list:
+                                    self.harness_log["relation_list"]["fallback_extract_calls"] += 1
+                            except Exception as log_exc:
+                                self.log_errors.append({
+                                    "video": self.video_id,
+                                    "step": step + 1,
+                                    "message": f"extract_reply_triplets failed: {log_exc}",
+                                })
                         if self.ledger is not None and reply_triplets:
                             self.ledger.add_reply(
                                 reply_triplets,
@@ -720,7 +701,9 @@ class SceneGraphAgent(BaseAgent):
                                 frame_times=tool_log_meta.get("frame_times"),
                             )
                     if action.function_name == "focus":
-                        self.harness_log["focus_checks"] += 1
+                        self.harness_log["focus_uses"] += 1
+                        if tool_log_meta.get("window_was_clipped"):
+                            self.harness_log["focus_clipped"] += 1
                     if action.function_name in ("overview", "skim", "focus"):
                         self.harness_log["frames_sent"] += int(tool_log_meta.get("num_frames") or 0)
                     if action.function_name == "answer" and isinstance(ans_log, dict):
@@ -739,6 +722,7 @@ class SceneGraphAgent(BaseAgent):
                         "vlm_prompt_full": tool_log_meta.get("vlm_prompt_full"),
                         "vlm_reply_full": tool_log_meta.get("vlm_reply_full"),
                         "reply_triplets": reply_triplets,
+                        "reply_triplets_source": triplet_source,
                         "catalog_before": catalog_before,
                         "catalog_after": catalog_after,
                         "catalog_added_ids": catalog_added_ids,

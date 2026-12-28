@@ -43,3 +43,26 @@ def apply_output_rules(graph: dict):
     if other_ids:
         graph["objects"] = [x for x in objs if not (isinstance(x, dict) and x.get("object_id", x.get("id")) in other_ids)]
     return graph, report
+
+
+# --predicate_definitions switch (S10). Short definitions for PVSG relation words that the agent
+# mixes up. Taken from the wrong-word cases of dev80 ref + 258 train videos (same pair, overlapping
+# time, other word): the agent often writes a general word (holding, looking at, next to, on)
+# where the annotators wrote the specific one: talking to -> looking at (10), cleaning -> holding (7),
+# playing with -> looking at (7), closing -> holding (4), blowing -> looking at (4), on -> in (7),
+# walking on -> in (5); and "in front of" (254 human uses) -> on / standing on / looking at (32).
+PREDICATE_DEFINITIONS = (
+    "Relation word guide (use the most specific word that is true):\n"
+    "- Name the action done with an object, not only 'holding': cleaning, cutting, stirring, opening, closing, "
+    "brushing, blowing, lighting, watering, throwing, pushing, pulling. 'holding' can be reported as well for the "
+    "time the object is in the hand.\n"
+    "- 'carrying' = holding while moving from one place to another; 'picking' = lifting it up; 'grabbing' = a quick grasp.\n"
+    "- 'talking to' = a person speaking to another person; use it instead of 'looking at' when they talk.\n"
+    "- 'playing with' = using a toy, ball or animal for fun; use it instead of 'holding' or 'looking at'.\n"
+    "- 'looking at' only when looking is the main thing and no action word fits.\n"
+    "- 'in front of' = a person or thing in front of another (for example adult in front of table, sink or stove "
+    "while working there); 'next to' / 'beside' = side by side without contact.\n"
+    "- 'on' = resting on top of a surface (cup on table); 'in' = inside a container or closed area (food in bowl, "
+    "child in crib).\n"
+    "- 'standing on' when still, 'walking on' / 'running on' when moving over a surface, 'sitting on', 'lying on'."
+)

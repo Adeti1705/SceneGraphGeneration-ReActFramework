@@ -92,6 +92,24 @@ def _ontology_guidance(config: dict) -> str:
         )
     return "\n".join(lines)
 
+def _harness_prompt_tail(config: dict, definitions: bool = True) -> str:
+    """Text added at the end of overview / skim / focus prompts by the harness (off by default).
+
+    - base fix 1 (--base_v2): the reply ends with a RELATIONS: list read by code, instead of a
+      separate extraction call per reply.
+    - S10 (--predicate_definitions): short definitions of relation words that get mixed up.
+    """
+    tail = ""
+    vocab_mode = str(config.get("vocab_mode", "reference")).strip().lower()
+    if definitions and config.get("predicate_definitions") and vocab_mode != "none":
+        from ..harness.rules import PREDICATE_DEFINITIONS
+        tail += "\n\n" + PREDICATE_DEFINITIONS
+    if config.get("reply_relation_list"):
+        from ..harness.reply_list import INSTRUCTION
+        tail += INSTRUCTION
+    return tail
+
+
 def _format_visual_content(frames: list, timestamps: list, prompt_text: str, config: dict) -> list:
     """Formats visual prompt content, choosing between a single contact sheet (for single-image
     models) and discrete individual images (for multi-image models like Kimi K3).
@@ -163,6 +181,7 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
         "3. Describe prominent static spatial and support relations (e.g. object on table person sitting on chair, cabinet on wall).\n"
         "Do not assign numeric IDs; the finalizer assigns stable IDs."
     )
+    prompt_text += _harness_prompt_tail(config, definitions=False)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -270,6 +289,7 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
         "- Object category and distinguishing attributes (or instance identifier)\n"
         "- Temporal bounds in seconds: For ongoing/static relations, span across the timestamps where they co-exist in that state. For transient actions, tightly bound start/end to the specific timestamps where the action occurs. Keep discontinuous intervals separate."
     )
+    prompt_text += _harness_prompt_tail(config)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -321,11 +341,6 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         vr, raw_start, raw_end, max_seconds=max_focus_seconds
     )
     query = parameters.get("query", "Verify precise spatial predicate and contact interaction.")
-    if config.get("scenegraph_focus_fps"):
-        query = (
-            f"{query}\nAlso report, for every action you can see, the first and last sampled timestamp "
-            "where it is visible."
-        )
 
     interval_seconds = max(0.0, end_time - start_time)
     total_slice_frames = max(1, int(interval_seconds * fps) + 1)
@@ -345,13 +360,6 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
             "scenegraph_focus_base", config.get("focus_base", 2)
         )
         num_frames = min(num_frames, total_slice_frames)
-    focus_fps = config.get("scenegraph_focus_fps")
-    if focus_fps:
-        # Harness focus fix (B1): sample the clip at a fixed rate (default 2 fps, so an 8 s clip
-        # gets 16 frames), at least 4 frames, scaled by frame_sampling_factor like the other tools.
-        num_frames = int(math.ceil(interval_seconds * float(focus_fps))) + 1
-        num_frames = max(4, num_frames * int(config.get("frame_sampling_factor", 1)))
-        num_frames = min(num_frames, int(config.get("scenegraph_focus_max_frames", 17)), total_slice_frames)
 
     indices = _sample_indices(vr, start_time, end_time, num_frames)
     frames = [vr[idx].asnumpy() for idx in indices]
@@ -368,6 +376,7 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         "2. Specifically describe the subject and object (including furniture/structural 'stuff' like table, chair, countertop, wall, or specific persons/props).\n"
         "3. Cite the exact sample timestamps supporting the relation. Provide tight start/end bounds in seconds based on visible evidence (do not guess beyond the observed timestamps). If unverified, report unverified."
     )
+    prompt_text += _harness_prompt_tail(config)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -403,6 +412,18 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
             pass
     if not res_str or set(res_str) == {"!"}:
         return "Failed to verify focus predicate details. Check vision capability of model."
+    if config.get("honest_focus"):
+        # Base fix 3: say which seconds were really looked at. Before, a 9 s request was cut to
+        # 4 s without telling the agent (Aditi's trajectory analysis: 3.9 s of 8.8 s asked).
+        if abs(start_time - raw_start) > 1e-3 or abs(end_time - raw_end) > 1e-3:
+            header = (
+                f"[Focus looked only at {start_time:.1f}s to {end_time:.1f}s (you asked for {raw_start:.1f}s to "
+                f"{raw_end:.1f}s; one focus call covers at most {max_focus_seconds:.0f}s). "
+                f"Nothing outside {start_time:.1f}s to {end_time:.1f}s was checked.]\n"
+            )
+        else:
+            header = f"[Focus looked at {start_time:.1f}s to {end_time:.1f}s.]\n"
+        res_str = header + res_str
     return res_str
 
 
@@ -1142,15 +1163,9 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
 
     ledger = parameters.get("_ledger")
     harness_block = ""
-    if ledger is not None and parameters.get("_ledger_in_prompt") and ledger.entries:
-        harness_block += (
-            "Reply memory (every triplet the tool replies reported, names mapped to the reference words, "
-            "times merged across all replies; 'seen Nx' = number of replies that mentioned it):\n"
-            f"{ledger.as_prompt_lines()}\n"
-            "Rules for the reply memory: include every triplet of this list that is visually supported, "
-            "with the merged times shown (do not shorten them to the last window). "
-            "Relations reported only once are still valid. Use the reference words exactly as written.\n\n"
-        )
+    if config.get("predicate_definitions") and vocab_mode != "none":
+        from ..harness.rules import PREDICATE_DEFINITIONS
+        harness_block += PREDICATE_DEFINITIONS + "\n\n"
     if parameters.get("_answer_guard") and ledger is not None:
         harness_block += (
             "Only output relations that appear in the observations above. Do not add relations, objects or "
@@ -1372,6 +1387,19 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         if isinstance(answer_log, dict):
             answer_log["error"] = err_msg
         raise ValueError(err_msg) from exc
+    postprocess = parameters.get("_postprocess")
+    if postprocess is not None:
+        # Harness rules on the final graph: S2, S4, S1 and the base time rule (videoseek/harness/post.py)
+        if isinstance(answer_log, dict):
+            try:
+                answer_log["graph_before_harness_post"] = copy.deepcopy(raw_graph)
+            except Exception:
+                pass
+        raw_graph, post_report = postprocess(raw_graph)
+        if isinstance(answer_log, dict):
+            answer_log.setdefault("harness", {})
+            if isinstance(answer_log["harness"], dict):
+                answer_log["harness"]["post"] = post_report
     if isinstance(answer_log, dict):
         try:
             answer_log["graph_after_cleanup"] = copy.deepcopy(raw_graph)
