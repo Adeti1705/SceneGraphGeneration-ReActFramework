@@ -128,7 +128,7 @@ nvidia-smi | head -4     # read "CUDA Version" (top right)
 # CUDA Version 12.1 or higher:
 pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
 # (11.8 to 12.0: use .../whl/cu118 instead)
-pip install "transformers>=4.40,<5" open_clip_torch opencv-python-headless pillow numpy
+pip install "transformers>=4.40,<5" open_clip_torch opencv-python-headless pillow numpy scipy
 bash s8_frame_scorer/run_s8.sh test     # must end with ALL S8 TESTS PASSED
 ```
 

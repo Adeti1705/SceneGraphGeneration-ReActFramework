@@ -424,7 +424,7 @@ def main(argv=None):
         return
     models = load_models(a, groups)
     err = out / f"errors_shard{a.shard}.txt"
-    t0, secs = time.time(), 0.0
+    t0, secs, ok_n, fails = time.time(), 0.0, 0, []
     for k, r in enumerate(todo, 1):
         p = video_path(r, roots, pats)
         dst = feature_path(out, r["dataset"], r["video_id"])
@@ -437,13 +437,21 @@ def main(argv=None):
             np.savez_compressed(tmp, **arr)
             tmp.replace(dst)
             secs += float(arr["duration"])
-        except Exception as exc:  # one bad video never stops the shard
+            ok_n += 1
+        except Exception as exc:  # one bad video never stops the shard ...
+            msg = f"{type(exc).__name__}: {exc}"
             with open(err, "a") as f:
-                f.write(f"{r['dataset']}\t{r['video_id']}\t{type(exc).__name__}: {exc}\n")
+                f.write(f"{r['dataset']}\t{r['video_id']}\t{msg}\n")
+            fails.append(type(exc).__name__)
+            if ok_n == 0 and len(fails) >= 3 and len(set(fails)) == 1:
+                # ... but the same error on the first 3 videos is a setup problem (a missing package,
+                # a wrong path): stop instead of failing on every video
+                raise SystemExit(f"shard {a.shard}: the first {len(fails)} videos all failed with the same error:\n  {msg}\n"
+                                 f"Fix it, delete {err}, and start again (finished videos are kept).")
         if k % 10 == 0 or k == len(todo):
             el = time.time() - t0
-            print(f"  {k}/{len(todo)} videos, {secs / 3600:.1f} h of video, {el / 60:.1f} min, "
-                  f"{secs / max(el, 1e-6):.1f} video-seconds per second", flush=True)
+            print(f"  {k}/{len(todo)} videos ({len(fails)} failed, see {err.name}), {secs / 3600:.1f} h of video, "
+                  f"{el / 60:.1f} min, {secs / max(el, 1e-6):.1f} video-seconds per second", flush=True)
 
 
 if __name__ == "__main__":
