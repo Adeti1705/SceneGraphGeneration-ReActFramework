@@ -1,9 +1,10 @@
-"""Smoke test for harness v2 (new base + switches). No API calls: the model is faked.
+"""Smoke test for harness version 5. No API calls: the model is faked.
 
 Run:  python -m tests.test_harness_smoke
-Makes a 40 s synthetic video and runs the agent with (a) Aditi's settings (ref), (b) --base_v2,
-(c) base + S1/S2/S3, (d) base + S4 focus checks, (e) base + S5 + S10 + scout frames, and checks
-the logs, the model calls and the final graph.
+Makes a 40 s synthetic video and runs the agent with (a) Aditi's settings (ref, unchanged),
+(b) --base_v5, (c) v5 without the never-seen-together check, (d) v5 + S4 (new rules),
+(e) v5 + photo choice from a score file (S7/S8) and the fallback when the file is missing,
+(f) scout photos, and unit checks of the check, the photo planner and the replay tool.
 """
 import json
 import sys
@@ -18,7 +19,8 @@ sys.path.insert(0, str(ROOT))
 
 import videoseek.scenegraph_agent as agent_mod  # noqa: E402
 import videoseek.tools.scenegraph_tools as tools_mod  # noqa: E402
-from videoseek.harness.reply_list import split_relation_list  # noqa: E402
+from videoseek.harness.frames import plan_times_scores  # noqa: E402
+from videoseek.harness.post import postprocess_graph, seen_together, text_stems  # noqa: E402
 
 OBJS = {"thing": ["adult", "cup", "table", "knife", "others", "spoon"], "stuff": ["floor", "wall"]}
 PREDS = ["holding", "on", "picking", "cutting", "standing on", "next to", "dancing on"]
@@ -76,6 +78,17 @@ class FakeModel:
             return resp(json.dumps({"triplets": [["Woman 1", "holds", "coffee cup", 0, 10],
                                                  ["cup", "on", "table", None, None],
                                                  ["woman", "picks up", "knife", None, None]]}))
+        if _purpose == "triplet_extract_batch":
+            obs = []
+            for part in text.split("### Observation ")[1:]:
+                if "picks up the knife between" in part:
+                    obs.append([["woman", "picks up", "knife", 12.5, 13.5]])
+                elif "holding a coffee cup" in part:
+                    obs.append([["Woman 1", "holds", "coffee cup", 0, 10], ["cup", "on", "table", None, None],
+                                ["woman", "picks up", "knife", 12, 14]])
+                else:
+                    obs.append([["adult", "holding", "cup", None, None], ["cup", "on", "table", None, None]])
+            return resp(json.dumps({"observations": [{"id": i + 1, "triplets": t} for i, t in enumerate(obs)]}))
         if _purpose == "focus_check":
             if "dancing on" in text:
                 return resp("VISIBLE: no\nFIRST: none\nLAST: none")
@@ -84,11 +97,12 @@ class FakeModel:
             return resp(json.dumps({
                 "objects": [{"object_id": 1, "category": "woman"}, {"object_id": 2, "category": "coffee cup"},
                             {"object_id": 3, "category": "table"}, {"object_id": 4, "category": "knife"},
-                            {"object_id": 5, "category": "others"}],
+                            {"object_id": 5, "category": "others"}, {"object_id": 6, "category": "spoon"}],
                 "relations_seconds": [[1, 2, "holds", [[0, 10]]], [2, 3, "on", [[0, 20]]],
                                       [1, 4, "picks up", [[12.5, 13.5]]],
-                                      [1, 3, "dancing on", [[5, 6]]],        # made up: no tool reported it
-                                      [5, 3, "on", [[0, 5]]]]}))
+                                      [1, 3, "dancing on", [[5, 6]]],        # made up, but woman + table were seen together
+                                      [5, 3, "on", [[0, 5]]],                # "others" never in a reply
+                                      [1, 6, "holding", [[20, 22]]]]}))      # spoon never in a reply
         return resp("{}")
 
 
@@ -111,27 +125,36 @@ def rels_of(traj):
     return {(cats[s], p, cats[o]): spans for s, o, p, spans in g["relations_seconds"]}
 
 
-def test_parser():
-    prose, t, found = split_relation_list("Text here.\n\nRELATIONS:\n- a | on | b | 1-2\n* c | holding | d | ?\nnot a row\n")
-    assert found and prose == "Text here.\n\n\nnot a row" and t == [["a", "on", "b", 1.0, 2.0], ["c", "holding", "d", None, None]], (prose, t)
-    _, t, found = split_relation_list("x\n### RELATIONS\n| subject | predicate | object | start-end |\n| `a` | on | b | 3.5s to 7s |")
-    assert found and t == [["a", "on", "b", 3.5, 7.0]], t
-    _, t, found = split_relation_list("no list in this reply")
-    assert not found and t == []
-    txt = "**Relations:**\n- adult holding cup\n- cup on table\nMore prose."
-    assert split_relation_list(txt) == (txt, [], False), "title-case heading must not be cut"
-    prose, t, found = split_relation_list("Prose.\nRELATIONS:\na | on | b | 1-2\nLater I also saw a dog.")
-    assert found and t == [["a", "on", "b", 1.0, 2.0]] and "Later I also saw a dog." in prose, (prose, t)
-    txt = "Prose.\nRELATIONS:\nThe adult holds the cup.\na | on | b | 1-2"
-    assert split_relation_list(txt) == (txt, [], False), "prose right after the header: leave untouched"
-    _, t, found = split_relation_list("Prose.\nRELATIONS:\n```\na | on | b | 1-2\n```")
-    assert found and t == [["a", "on", "b", 1.0, 2.0]], t
-    print("parser ok")
+def test_units(tmp):
+    # never-seen-together check on its own
+    replies = ["A woman is holding a coffee cup. The cup is on the table.", "The adult picks up knives."]
+    st = [text_stems(r) for r in replies]
+    assert seen_together("woman", "table", st) and seen_together("adult", "knife", st)
+    assert not seen_together("woman", "knife", st) and not seen_together("woman", "spoon", st)
+    g = {"objects": [{"object_id": 1, "category": "woman"}, {"object_id": 2, "category": "table"},
+                     {"object_id": 3, "category": "knife"}],
+         "relations_seconds": [[1, 2, "next to", [[0, 4]]], [1, 3, "holding", [[1, 2], [1.5, 3]]]]}
+    out, rep = postprocess_graph(json.loads(json.dumps(g)), replies, duration=10, seen_check=True)
+    assert [r[2] for r in out["relations_seconds"]] == ["next to"] and rep["never_seen_together"] == [["woman", "holding", "knife"]]
+    out, rep = postprocess_graph(json.loads(json.dumps(g)), replies, duration=10, seen_check=False)
+    assert out["relations_seconds"][1][3] == [[1.0, 3.0]], "overlapping spans are merged, never widened"
+    out, rep = postprocess_graph(json.loads(json.dumps(g)), [], duration=10, seen_check=True)
+    assert len(out["relations_seconds"]) == 2, "no reply text: nothing removed"
+    # photo planner from scores: matched budget, both ends, two photos around each peak
+    times = [i + 0.5 for i in range(40)]
+    score = [0.05] * 40
+    score[12], score[30] = 0.9, 0.7
+    sel, info = plan_times_scores({"times": times, "score": score}, 0.0, 39.9, 8)
+    assert len(sel) == 8 and sel[0] == 0.0 and sel[-1] == 39.9, sel
+    assert any(abs(t - 12.0) < 1e-6 for t in sel) and any(abs(t - 30.0) < 1e-6 for t in sel) and any(abs(t - 31.0) < 1e-6 for t in sel), sel
+    sel, _ = plan_times_scores({"times": times, "score": [0.1] * 40}, 0.0, 39.9, 6)
+    assert len(sel) == 6, sel                      # flat scores: coverage + gap filling only
+    print("units ok")
 
 
 def main():
-    test_parser()
     tmp = Path(tempfile.mkdtemp())
+    test_units(tmp)
     video = tmp / "v.mp4"
     make_video(video)
     plan = ["ACTION: tool_call('overview')",
@@ -143,80 +166,83 @@ def main():
     a, traj, fake = run(video, {}, plan)
     assert traj.final_answer, "ref run did not answer"
     assert fake.calls.count("triplet_extract") == 3, fake.calls
-    assert a.harness_log["post"] is None and a.harness_log["settings"]["base_v2"] is False
-    assert all("RELATIONS:" not in p for p in fake.prompts["vlm"]), "ref prompts changed"
+    assert a.harness_log["post"] is None and a.harness_log["settings"]["base_v5"] is False
+    assert "Direction:" not in a.answer_log["prompt_full"], "ref answer prompt changed"
+    ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
+    assert ov.extra["num_frames"] == 6, ov.extra["num_frames"]
     r = rels_of(traj)
-    assert r[("woman", "picks up", "knife")] == [[12.5, 13.5]], r
+    assert r[("woman", "picks up", "knife")] == [[12.5, 13.5]] and ("spoon" in str(r)), r
     ref_calls = len(fake.calls)
     print("ref ok; calls:", ref_calls, fake.calls)
 
-    # (b) new base: relation list in the reply, no extraction call, time rule, honest focus
-    a, traj, fake = run(video, {"base_v2": True}, plan)
+    # (b) version 5 base
+    a, traj, fake = run(video, {"base_v5": True}, plan)
     hl = a.harness_log
-    assert "triplet_extract" not in fake.calls, fake.calls
+    assert not any(c.startswith("triplet_extract") for c in fake.calls), fake.calls
     assert len(fake.calls) == ref_calls - 3, (len(fake.calls), ref_calls)
-    assert hl["relation_list"]["found"] == 3 and hl["relation_list"]["triplets"] == 6, hl["relation_list"]
+    ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
+    assert ov.extra["num_frames"] == 8, ov.extra["num_frames"]
+    assert "Direction:" in a.answer_log["prompt_full"] and "'adult holding cup'" in a.answer_log["prompt_full"]
     tool_msgs = [m["content"] for m in a.messages if m.get("role") == "tool"]
-    assert not any("RELATIONS" in m for m in tool_msgs), "relation list leaked into the history"
-    assert "| holds |" not in a.answer_log["prompt_full"]
-    focus_msg = [m for m in tool_msgs if "'focus'" in m][0]
-    assert "Focus looked only at 9.0s to 13.0s (you asked for 9.0s to 17.0s" in focus_msg, focus_msg[:300]
-    assert hl["focus_clipped"] == 1
-    assert any("cut to its first 4s" in p for p in fake.prompts["planner"])
+    assert any("Focus looked only at 9.0s to 13.0s (you asked for 9.0s to 17.0s" in m for m in tool_msgs)
+    assert hl["focus_clipped"] == 1 and any("cut to its first 4s" in p for p in fake.prompts["planner"])
     r = rels_of(traj)
-    assert r[("woman", "picks up", "knife")] == [[10.5, 15.5]], r          # 12.5-13.5 widened by 2 s
-    assert r[("woman", "holds", "coffee cup")] == [[0.0, 12.0]], r
-    steps = [s for s in traj.steps if s.action.function_name == "skim"]
-    assert steps[0].extra["reply_triplets_source"] == "reply_list"
-    assert any(e["subject"] == "adult" and e["predicate"] == "picking" and len(e["steps"]) == 2 for e in a.ledger.to_json())
-    print("base ok; calls:", len(fake.calls), "post:", {k: hl["post"][k] for k in ("relations_in", "relations_out")})
+    assert r[("woman", "picks up", "knife")] == [[12.5, 13.5]], r        # times exactly as answered
+    assert r[("woman", "holds", "coffee cup")] == [[0.0, 10.0]], r
+    assert ("woman", "holding", "spoon") not in r and ("others", "on", "table") not in r, r
+    assert ("woman", "dancing on", "table") in r, "seen together once is enough: kept"
+    assert sorted(map(tuple, hl["post"]["never_seen_together"])) == [("others", "on", "table"), ("woman", "holding", "spoon")]
+    assert "graph_before_harness_post" in a.answer_log and len(a.reply_texts) == 3
+    print("v5 base ok; calls:", len(fake.calls), "removed:", hl["post"]["never_seen_together"])
 
-    # (b2) a reply without the list: one fallback extraction call per such reply
-    a, traj, fake = run(video, {"base_v2": True}, plan, with_list=False)
-    assert a.harness_log["relation_list"]["missing"] == 3, a.harness_log["relation_list"]
-    n_fb = a.harness_log["relation_list"]["fallback_extract_calls"]
-    assert fake.calls.count("triplet_extract") == n_fb == 3, (fake.calls, n_fb)
-    print("fallback ok;", n_fb, "fallback calls")
+    # (c) v5 without the check
+    a, traj, fake = run(video, {"base_v5": True, "seen_check": False}, plan)
+    assert ("woman", "holding", "spoon") in rels_of(traj) and a.harness_log["post"] is None
+    print("v5 no check ok")
 
-    # (c) base + S1 static prior + S2 spatial evidence + S3 answer guard
-    a, traj, fake = run(video, {"base_v2": True, "static_prior": True, "spatial_evidence": 3, "answer_guard": True}, plan)
-    hl = a.harness_log
-    r = rels_of(traj)
-    assert ("woman", "dancing on", "table") not in r, "guard failed"
-    assert any("dancing on" in str(x) for x in hl["answer_guard"]["guard_removed"])
-    assert ("coffee cup", "on", "table") not in r, "S2 should drop 'on' seen 2x"
-    assert hl["post"]["spatial_dropped"], hl["post"]
-    a, traj, fake = run(video, {"base_v2": True, "static_prior": True, "spatial_evidence": 2}, plan)
-    r = rels_of(traj)
-    assert r[("coffee cup", "on", "table")] == [[0.0, a.duration]], r     # S1: whole video
-    print("S1/S2/S3 ok")
-
-    # (d) base + S4 focus checks: at most 2 one-call checks, never adds
-    a, traj, fake = run(video, {"base_v2": True, "focus_check": 2}, plan)
+    # (d) v5 + S4 new rules: short actions only, exact photo times, drop only on "no"
+    a, traj, fake = run(video, {"base_v5": True, "focus_check": 2}, plan)
     hl = a.harness_log
     assert fake.calls.count("focus_check") == 2, fake.calls
     assert "planner" not in fake.calls[fake.calls.index("answer"):], "checks must not call the planner"
-    acts = {tuple(c["relation"]): c["action"] for c in hl["post"]["focus_checks"]}
-    assert acts[("woman", "dancing on", "table")] == "dropped relation", acts
-    assert acts[("woman", "picks up", "knife")] == "re-timed", acts
+    acts = {tuple(c["relation"]): c for c in hl["post"]["focus_checks"]}
+    assert set(acts) == {("woman", "dancing on", "table"), ("woman", "picks up", "knife")}, acts.keys()
+    assert acts[("woman", "dancing on", "table")]["action"] == "dropped relation"
+    assert acts[("woman", "picks up", "knife")]["action"] == "re-timed"
     r = rels_of(traj)
     assert ("woman", "dancing on", "table") not in r
-    s0, s1 = r[("woman", "picks up", "knife")][0]
-    assert 9.0 < s0 < 10.0 and 15.0 < s1 < 16.0, (s0, s1)                 # 12-13 +- half gap, then +- 2 s
-    assert len(r) <= 5 and hl["frames_sent_focus_checks"] == 16
-    print("S4 ok;", acts)
+    assert r[("woman", "picks up", "knife")] == [[12.0, 13.0]], r           # exact photos, no padding
+    assert hl["frames_sent_focus_checks"] == 24
+    print("v5 + S4 ok")
 
-    # (e) base + S5 output rules + S10 definitions + scout frames
-    a, traj, fake = run(video, {"base_v2": True, "output_rules": True, "predicate_definitions": True,
-                                "frame_select": "scout", "scan_features": "pixels"}, plan)
-    g = json.loads(traj.final_answer)
-    assert not any(o["category"] == "others" for o in g["objects"])
-    skim_prompt = [p for p in fake.prompts["vlm"] if "Segment Interval" in p][0]
-    assert "Relation word guide" in skim_prompt and "Relation word guide" in a.answer_log["prompt_full"]
+    # (e) v5 + photos from a score file (S7 / S8), and the fallback when it is missing
+    sdir = tmp / "scores"
+    sdir.mkdir()
+    b = [0.05] * 40
+    b[12], b[30] = 0.9, 0.8
+    (sdir / "v.json").write_text(json.dumps({"video_id": "v", "fps": 1, "t0": 0.5, "boundary": b, "source": "test"}))
+    a, traj, fake = run(video, {"base_v5": True, "frame_select": "scores", "frame_scores_dir": str(sdir)}, plan)
+    ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
+    ft = ov.extra["frame_times"]
+    assert ov.extra["num_frames"] == 8 and ft[0] == 0.0 and ft[-1] >= 39.0, ft
+    assert any(11.5 <= t <= 13.5 for t in ft) and any(29.0 <= t <= 31.5 for t in ft), ft
+    sk = [s for s in traj.steps if s.action.function_name == "skim"][0]
+    assert sk.extra["num_frames"] == 8 and any(11.5 <= t <= 13.5 for t in sk.extra["frame_times"]), sk.extra["frame_times"]
+    fc = [s for s in traj.steps if s.action.function_name == "focus"][0]
+    assert fc.extra["num_frames"] == 8, "focus photos unchanged"
+    assert a.harness_log["frame_scan"]["method"] == "scores" and not a.harness_log["frame_scan"]["missing"]
+    a, traj, fake = run(video, {"base_v5": True, "frame_select": "scores", "frame_scores_dir": str(tmp / "none")}, plan)
+    assert a.harness_log["frame_scan"]["missing"] and traj.final_answer
+    ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
+    assert ov.extra["num_frames"] == 8
+    print("v5 + score-file photos ok:", ft)
+
+    # (f) scout photos (S7 starting point)
+    a, traj, fake = run(video, {"base_v5": True, "frame_select": "scout", "scan_features": "pixels"}, plan)
     ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
     assert ov.extra["frame_times"][0] == 0.0 and ov.extra["frame_times"][-1] >= 39.0
     assert any(11 <= t <= 15 or 29 <= t <= 32 for t in ov.extra["frame_times"]), "no busy frame chosen"
-    print("S5/S10/scout ok")
+    print("scout ok")
     print("ALL SMOKE TESTS PASSED")
 
 

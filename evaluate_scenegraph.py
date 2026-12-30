@@ -86,21 +86,14 @@ def parse_args():
         help="Vocabulary mode for prompts: 'none' (strictly open-vocab), 'reference' (soft reference), or 'closed' (strictly constrained). Defaults to 'none' for svg2test and 'reference' for PVSG.",
     )
     p.add_argument("--verbose", action="store_true", help="Print step logs.")
-    # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
-    # New base (docs/HARNESS_V2_PLAN.md): in-reply relation list (no extraction call), time rule, honest focus
-    p.add_argument("--base_v2", action="store_true", help="New base: relation list in each tool reply (no extraction call), time rule, honest focus window.")
-    p.add_argument("--time_pad", type=float, default=2.0, help="Base time rule: widen every final span by this many seconds on both sides (with --base_v2; 0 = off).")
-    # Switches, each tested alone on the new base
-    p.add_argument("--static_prior", action="store_true", help="S1: spatial/state relations (on, next to, wearing, ...) span the whole video.")
-    p.add_argument("--spatial_evidence", type=int, default=0, help="S2: keep a spatial/state relation only if the tool replies reported it at least N times (0 = off; plan: 3).")
-    p.add_argument("--answer_guard", action="store_true", help="S3: remove final relations that no tool reply reported.")
-    p.add_argument("--focus_check", type=int, default=0, help="S4: at most N code-chosen one-call checks of doubtful action relations after the answer (0 = off; plan: 2).")
-    p.add_argument("--output_rules", action="store_true", help="S5: drop 'others' relations and fix passive direction.")
-    p.add_argument("--predicate_definitions", action="store_true", help="S10: short definitions of relation words that get mixed up, in the skim/focus/answer prompts.")
-    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
-    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
-    p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
-    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan (auto = CLIP if installed, else pixels).")
+    # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"; docs/HARNESS_RUNBOOK.md)
+    p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
+    p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: keep relations whose subject and object never appear together in one tool reply (ablation).")
+    p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer; re-time to the photos that show it, drop only on a clear no (0 = off).")
+    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores"], help="How overview/skim pick photos: uniform (even), scout (hand-made change peaks), scores (per-second score files from S7 or S8).")
+    p.add_argument("--frame_scores_dir", default=None, help="Folder of per-video score files <video_id>.json (for --frame_select scores).")
+    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same photo count as uniform (use this); adaptive = count follows the busy moments (scout only).")
+    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan used by scout (auto = CLIP if installed, else pixels).")
     return p.parse_args()
 
 
@@ -1208,17 +1201,12 @@ def main():
         "vocab_mode": vocab_mode,
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
-        "base_v2": args.base_v2,
-        "time_pad": args.time_pad,
-        "static_prior": args.static_prior,
-        "spatial_evidence": args.spatial_evidence,
-        "answer_guard": args.answer_guard,
+        "base_v5": args.base_v5,
+        "seen_check": bool(args.base_v5 and not args.no_seen_check),
         "focus_check": args.focus_check,
-        "output_rules": args.output_rules,
-        "predicate_definitions": args.predicate_definitions,
         "frame_select": args.frame_select,
+        "frame_scores_dir": args.frame_scores_dir,
         "frame_budget": args.frame_budget,
-        "frame_scorer": args.frame_scorer,
         "scan_features": args.scan_features,
     })
 

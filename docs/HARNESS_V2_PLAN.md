@@ -1,7 +1,100 @@
 # Harness v2: new base and switches
 
 Branch `claude/harness-v2`, built on `claude/harness-switches`. That branch stays as it was, so Exp 1 (dev80 `ref` vs `base`, commit `1011a8f`) can still be rerun.
-How to run: `docs/HARNESS_RUNBOOK.md` and `scripts/run_harness_v2.sh`.
+How to run: `docs/HARNESS_RUNBOOK.md` and `scripts/run_harness_v5.sh` (version 5; branch `claude/harness-v5`).
+
+## Version 5 (30 Dec): agreed by Aditi and Kanupriya, replaces versions 3 and 4
+
+**Why.** Every time rule (the 2 s pad of version 3, the frame-gap rule of version 4) moves the
+agent's times by a rule we chose instead of the agent finding the right moment. So version 5 has
+no time rule at all, and the time is attacked where it goes wrong: which photos the agent sees.
+
+**The base (`--base_v5`):**
+
+1. **No secretary call** after each reply (the agent never read it): about 9.5 calls per video.
+2. **No time rule**: spans exactly as the agent wrote them.
+3. **Overview 8 photos**, the same as a long skim and a focus.
+4. **S5 as prompt only**: one direction line in the answer prompt ("adult holding cup", never
+   "cup held by adult"), so subject and object do not flip. No code rewrite.
+5. **Honest focus** (kept).
+6. **Never-seen-together check** (code only): remove a final relation whose subject and object
+   never appear together in any one tool reply. A relation seen once is kept (one look may be the
+   only time it was visible). Offline on Aditi's ref: 78 removed, 4 of them right; F1 (all
+   relations, per video) 20.6 -> 20.8, 24 videos better / 4 worse. On the version 5 measures it is
+   about neutral: action F1 25.3 -> 25.2, spatial recall 34.2 -> 33.9. Kept as agreed; measured
+   again on the real run (ref_seen, v5_noseen).
+
+**Removed:** the 2 s pad, the frame-gap rule, the secretary (also its batch version), S1, S2,
+S3 (replaced by the check), the S5 code rewrite, S9, S10, the relation list, the old learned
+scorer. The version 4 branch work was never run and is not pushed.
+
+**Switches on the v5 base:**
+
+- **S4, new rules** (`--focus_check 2`): only short actions (< 3 s); re-time to the exact first/last
+  photo; drop only on a clear "no"; never because a relation was seen once.
+- **S7 (Aditi)**: photo choice from action peaks. `--frame_select scout` is a built-in start; her own
+  method plugs in as score files (`--frame_select scores --frame_scores_dir`).
+- **S8 (Kanupriya)**: a trained frame scorer (`s8_frame_scorer/`), the same score-file format.
+  Staged training from VidOR, weights saved at 50% and 100% of each dataset, each stage trained
+  on all data so far, mixed evenly.
+
+**How results are read now (`compare_runs.py --rule v5`):**
+
+- actions: precision, recall and F1 (both should be high);
+- spatial relations: recall only (the human labels miss many true spatial relations, so precision
+  is shown but not used);
+- at tIoU 0.1 / 0.3 / 0.5.
+
+KEEP = action F1 @0.5 up beyond its interval, flips beyond luck, spatial recall not lower, call
+budget.
+
+**Data roles (no video in two roles; near-duplicates removed from train/tune, never from test):**
+
+- **frame scorer training:** PVSG train minus dev80, VidOR train minus PVSG minus 300 held out,
+  VidVRD 700, EPIC-KITCHENS-100 train minus the 17 people of dev80/PVSG val, optional SVG2 subset;
+- **tuning:** dev80, VidOR 300 (agent: fixed 40), VidVRD 100 (agent: fixed 40), SVG2 500 (S8 only);
+- **final test, once:** PVSG val 62, VidOR val minus PVSG (agent: fixed 200), VidVRD test 200,
+  SVG2test 100.
+
+## Update (29 Dec): version 4 replaces the version 3 base below (history)
+
+The full story, every result and every conclusion: `notes/harness_plan_v2/Scene_graph_agent_versions_explained.pdf` in the svg2-implementation repo.
+
+**What Step A (version 3, `--base_v2`, sections 2-3 below) showed:**
+
+- **Cheaper:** 8.43 calls per video instead of 13.25, and 61 s instead of 105 s per video.
+- **More precise:** lenient precision 16.3 -> 22.2.
+- **Recall did not move:** 31.0 -> 31.3, for two reasons:
+  - **The in-reply relation list changed the model's replies.** They got 37% shorter, mentioned 34 relations per video instead of 80, the planner skimmed less, and the answer wrote 16 relations instead of 22. It really lost relations: 76 became wrong and 37 became right.
+  - **The 2 s time rule worked** (+4.7), but 2 s is a number we chose.
+
+**Version 4 (`--base_v4`):**
+
+1. **Aditi's tool prompts unchanged**, so no relation list. Only the planner's focus line adds "a longer window is cut to its first 4 s".
+2. **No per-reply extraction call.** The agent never read it. About 9.5 calls per video.
+3. **The frame-gap rule instead of the 2 s.**
+   - 100% of the agent's start and end times sit exactly on a frame it was shown, so the real boundary lies in the gap around it.
+   - Each end moves halfway to the neighbouring shown frame. No chosen number, no human labels, and the move shrinks by itself when frames are denser.
+   - Offline on ref: 31.0 -> 35.6 lenient, 20.6 -> 23.9 strict; 52 relations became right, 8 became wrong.
+4. **Honest focus** (kept).
+5. **One end-of-video extraction call**, only when S2, S3 or S4 is on.
+
+**Switch changes:**
+
+- **S9 is now time-based skim photos** (`--skim_frame_every 2`). `--frame_sampling_factor` is capped at 8 photos per call and changed almost nothing.
+- Short actions get the time right 19% of the time with photos 1-3 s apart, and 0% beyond 5 s. A third of the time misses are the right action at the wrong moment, a median 10.8 s away. So the photo switches (S9, S7, S8) go first.
+
+**New keep rule (`compare_runs.py --rule f1`):**
+
+- F1 per video is up, with its interval above 0;
+- more human relations became right than wrong, beyond luck (sign test p < 0.05);
+- wrong guesses per video did not go up;
+- the call budget holds.
+
+Under this rule:
+
+- **The old base would DROP:** F1 did not go up, and it made 4 more wrong guesses per video.
+- **Version 3 would DROP:** F1 went up, but as many relations became wrong as right. Its gain came from writing less.
 
 ## 1. Why a new base: what Exp 1 showed
 

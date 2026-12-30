@@ -92,24 +92,6 @@ def _ontology_guidance(config: dict) -> str:
         )
     return "\n".join(lines)
 
-def _harness_prompt_tail(config: dict, definitions: bool = True) -> str:
-    """Text added at the end of overview / skim / focus prompts by the harness (off by default).
-
-    - base fix 1 (--base_v2): the reply ends with a RELATIONS: list read by code, instead of a
-      separate extraction call per reply.
-    - S10 (--predicate_definitions): short definitions of relation words that get mixed up.
-    """
-    tail = ""
-    vocab_mode = str(config.get("vocab_mode", "reference")).strip().lower()
-    if definitions and config.get("predicate_definitions") and vocab_mode != "none":
-        from ..harness.rules import PREDICATE_DEFINITIONS
-        tail += "\n\n" + PREDICATE_DEFINITIONS
-    if config.get("reply_relation_list"):
-        from ..harness.reply_list import INSTRUCTION
-        tail += INSTRUCTION
-    return tail
-
-
 def _format_visual_content(frames: list, timestamps: list, prompt_text: str, config: dict) -> list:
     """Formats visual prompt content, choosing between a single contact sheet (for single-image
     models) and discrete individual images (for multi-image models like Kimi K3).
@@ -181,7 +163,6 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
         "3. Describe prominent static spatial and support relations (e.g. object on table person sitting on chair, cabinet on wall).\n"
         "Do not assign numeric IDs; the finalizer assigns stable IDs."
     )
-    prompt_text += _harness_prompt_tail(config, definitions=False)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -252,7 +233,6 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
             max_skim_frames,
             max(base_frames, int(math.ceil(interval_seconds))),
         )
-
     indices = _sample_indices(vr, start_time, end_time, num_frames)
     frame_scan = parameters.get("_frame_scan")
     if frame_scan is not None:
@@ -289,7 +269,6 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
         "- Object category and distinguishing attributes (or instance identifier)\n"
         "- Temporal bounds in seconds: For ongoing/static relations, span across the timestamps where they co-exist in that state. For transient actions, tightly bound start/end to the specific timestamps where the action occurs. Keep discontinuous intervals separate."
     )
-    prompt_text += _harness_prompt_tail(config)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -376,7 +355,6 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         "2. Specifically describe the subject and object (including furniture/structural 'stuff' like table, chair, countertop, wall, or specific persons/props).\n"
         "3. Cite the exact sample timestamps supporting the relation. Provide tight start/end bounds in seconds based on visible evidence (do not guess beyond the observed timestamps). If unverified, report unverified."
     )
-    prompt_text += _harness_prompt_tail(config)
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -1161,22 +1139,13 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         vocab_lines.append(f"{pred_hdr}: {json.dumps(predicates)}")
     vocab_block = ("\n".join(vocab_lines) + "\n\n") if vocab_lines else "\n"
 
-    ledger = parameters.get("_ledger")
     harness_block = ""
-    if config.get("predicate_definitions") and vocab_mode != "none":
-        from ..harness.rules import PREDICATE_DEFINITIONS
-        harness_block += PREDICATE_DEFINITIONS + "\n\n"
-    if parameters.get("_answer_guard") and ledger is not None:
+    if config.get("direction_lines"):
+        # Version 5, S5 as prompt only (no code rewrite of the output)
         harness_block += (
-            "Only output relations that appear in the observations above. Do not add relations, objects or "
-            "predicates that no observation reported.\n\n"
-        )
-    if parameters.get("_output_rules"):
-        harness_block += (
-            "Output rules:\n"
-            "- Never use the category 'other' or 'others'; if no listed word fits, use the plain name of the thing.\n"
-            "- Direction: the subject is the one doing the action or the thing that rests/is placed; "
-            "write 'adult holding cup', never 'cup held by adult'; write 'cup on table', never 'table under cup'.\n\n"
+            "Direction: the subject is the one doing the action, or the thing that rests or is placed. "
+            "Always write the active form: 'adult holding cup', never 'cup held by adult'; "
+            "'cup on table', never 'table under cup'.\n\n"
         )
 
     clean_prompt = [
@@ -1362,23 +1331,6 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
                 })
         graph["objects"] = sorted(out_objs, key=lambda x: x.get("object_id", 0))
 
-    if ledger is not None or parameters.get("_output_rules"):
-        from ..harness.ledger import map_and_guard_graph
-        from ..harness.rules import apply_output_rules
-        harness_report = {}
-        if parameters.get("_output_rules"):
-            graph, harness_report["output_rules"] = apply_output_rules(graph)
-        if ledger is not None and (parameters.get("_name_mapping") or parameters.get("_answer_guard")):
-            graph, report = map_and_guard_graph(
-                graph,
-                ledger,
-                map_names=bool(parameters.get("_name_mapping")),
-                guard=bool(parameters.get("_answer_guard")),
-            )
-            harness_report.update(report)
-        if isinstance(answer_log, dict):
-            answer_log["harness"] = harness_report
-
     try:
         raw_graph = _to_open_vocabulary_graph(graph, video_id, meta)
     except (TypeError, ValueError) as exc:
@@ -1389,7 +1341,7 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         raise ValueError(err_msg) from exc
     postprocess = parameters.get("_postprocess")
     if postprocess is not None:
-        # Harness rules on the final graph: S2, S4, S1 and the base time rule (videoseek/harness/post.py)
+        # Version 5 rules on the final graph: never-seen-together check, optional S4 (videoseek/harness/post.py)
         if isinstance(answer_log, dict):
             try:
                 answer_log["graph_before_harness_post"] = copy.deepcopy(raw_graph)

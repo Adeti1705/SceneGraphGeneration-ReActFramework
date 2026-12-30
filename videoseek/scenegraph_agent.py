@@ -102,34 +102,32 @@ class SceneGraphAgent(BaseAgent):
         self.log_errors: List[dict] = []
         self.forced_answer_last_step: bool = False
 
-        # ---- Harness v2: new base and switches (docs/HARNESS_V2_PLAN.md). Everything is off unless
+        # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"). Everything is off unless
         # a flag is given, so a run without flags is Aditi's agent exactly as before (the ref run).
-        self.base_v2 = bool(config.get("base_v2", False))
-        # base fix 1: tool replies end with a RELATIONS: list read by code (no extraction call)
-        self.reply_relation_list = self.base_v2 and bool(config.get("reply_relation_list", True))
-        # base fix 2: widen every final span by this many seconds (0 = off)
-        self.time_pad = float(config.get("time_pad", 2.0) if self.base_v2 else 0.0)
-        # base fix 3: focus replies say which seconds were really looked at
-        self.honest_focus = self.base_v2 and bool(config.get("honest_focus", True))
-        # switches
-        self.static_prior = bool(config.get("static_prior", False))            # S1
-        self.spatial_evidence = int(config.get("spatial_evidence", 0) or 0)    # S2 (0 = off)
-        self.answer_guard = bool(config.get("answer_guard", False))            # S3
+        # --base_v5: Aditi's prompts; NO extraction (secretary) call after the replies; NO time rule
+        # (spans are written by the agent and never widened); overview 8 photos like skim/focus;
+        # direction lines in the answer prompt (prompt only, no code rewrite); honest focus window;
+        # code-only never-seen-together check on the final relations (no model call).
+        self.base_v5 = bool(config.get("base_v5", False))
+        self.honest_focus = self.base_v5 and bool(config.get("honest_focus", True))
+        self.seen_check = self.base_v5 and bool(config.get("seen_check", True))
         self.focus_check = int(config.get("focus_check", 0) or 0)              # S4 (0 = off)
-        self.output_rules = bool(config.get("output_rules", False))            # S5
-        self.predicate_definitions = bool(config.get("predicate_definitions", False))  # S10
         self.frame_select = (config.get("frame_select") or "uniform").strip().lower()  # S7 / S8
-        if self.reply_relation_list:
-            self.config["reply_relation_list"] = True
-            self.config["log_reply_triplets"] = False  # the separate extraction call is not needed
+        if self.base_v5:
+            self.config["log_reply_triplets"] = False   # no secretary call
+            self.config["direction_lines"] = True       # S5 as prompt lines in the answer step
+            self.config["overview_num_frames"] = 8      # same as a long skim and a focus
+            self.config["overview_base"] = 8            # (contact-sheet models)
         if self.honest_focus:
             self.config["honest_focus"] = True
-        if self.predicate_definitions:
-            self.config["predicate_definitions"] = True
         self.frame_scan = None
-        if self.frame_select in ("scout", "learned"):
+        if self.frame_select == "scout":
             from .harness.frames import scan_video
             self.frame_scan = scan_video(self.vr, self.config)
+        elif self.frame_select == "scores":
+            from .harness.frames import load_score_scan
+            self.frame_scan = load_score_scan(self.config.get("frame_scores_dir"), self.video_id,
+                                              self.duration, self.config)
         self.ledger = None
         self.harness_log: dict = {}
 
@@ -153,30 +151,26 @@ class SceneGraphAgent(BaseAgent):
         self.log_errors = []
         self.forced_answer_last_step = False
         self.ledger = self._new_ledger()
+        self.reply_texts = []
         self.harness_log = {
             "settings": {
-                "base_v2": self.base_v2,
-                "reply_relation_list": self.reply_relation_list,
-                "time_pad": self.time_pad,
+                "base_v5": self.base_v5,
                 "honest_focus": self.honest_focus,
-                "static_prior": self.static_prior,
-                "spatial_evidence": self.spatial_evidence,
-                "answer_guard": self.answer_guard,
+                "seen_check": self.seen_check,
                 "focus_check": self.focus_check,
-                "output_rules": self.output_rules,
                 "entity_anchored": self.entity_anchored,
-                "predicate_definitions": self.predicate_definitions,
                 "frame_select": self.frame_select,
+                "frame_scores_dir": self.config.get("frame_scores_dir"),
                 "frame_budget": self.config.get("frame_budget", "matched"),
                 "frame_sampling_factor": self.config.get("frame_sampling_factor", 1),
+                "overview_num_frames": self.config.get("overview_num_frames"),
                 "focus_max_seconds": self.config.get("scenegraph_focus_max_seconds", 4.0),
                 "log_reply_triplets": bool(self.config.get("log_reply_triplets", True)),
+                "direction_lines": bool(self.config.get("direction_lines", False)),
                 "system_prompt_chars": len(self.system_prompt_template or ""),
             },
             "focus_uses": 0,
             "focus_clipped": 0,
-            "relation_list": {"found": 0, "missing": 0, "fallback_extract_calls": 0, "triplets": 0},
-            "answer_guard": None,
             "post": None,
             "frames_sent": 0,
             "frames_sent_focus_checks": 0,
@@ -328,9 +322,10 @@ class SceneGraphAgent(BaseAgent):
             thought = "Fallback: no valid tool call was extracted, so finalize from the available observations."
         return action, thought
 
-    # ------------------------------------------------------------------ harness v2 helpers
+    # ------------------------------------------------------------------ harness v5 helpers
     def _postprocess(self, graph):
-        """Final-graph rules (S2, S4, S1, base time rule). Called by the answer tool."""
+        """Final-graph rules of version 5 (never-seen-together check, optional S4). Called by the
+        answer tool after the graph is built; the graph before this step is kept in answer_log."""
         from .harness.post import postprocess_graph
         checker = None
         if self.focus_check > 0:
@@ -338,8 +333,8 @@ class SceneGraphAgent(BaseAgent):
             checker = FocusChecker(self.vr, self.config, call_llm_api, get_message_content,
                                    max_checks=self.focus_check, duration=self.duration)
         graph, report = postprocess_graph(
-            graph, self.ledger, duration=self.duration, time_pad=self.time_pad,
-            static_prior=self.static_prior, spatial_min=self.spatial_evidence, checker=checker,
+            graph, self.reply_texts, duration=self.duration,
+            seen_check=self.seen_check, checker=checker,
         )
         if checker is not None:
             self.harness_log["frames_sent_focus_checks"] = checker.frames_sent
@@ -353,7 +348,7 @@ class SceneGraphAgent(BaseAgent):
         return "[short clip <= 4s]"
 
     def _needs_post(self) -> bool:
-        return bool(self.time_pad > 0 or self.static_prior or self.spatial_evidence > 0 or self.focus_check > 0)
+        return bool(self.seen_check or self.focus_check > 0)
 
     def __scheduled_action(self, step: int) -> Action | None:
         if self.pure_react:
@@ -411,10 +406,6 @@ class SceneGraphAgent(BaseAgent):
                 "predicates": self.config.get("scenegraph_predicates", []),
                 "anchored_objects": self.anchored_objects if self.entity_anchored else None,
                 "_answer_log": answer_log,
-                "_ledger": self.ledger if self.answer_guard else None,
-                "_name_mapping": False,
-                "_answer_guard": self.answer_guard,
-                "_output_rules": self.output_rules,
                 "_postprocess": self._postprocess if self._needs_post() else None,
             }
         else:
@@ -595,19 +586,6 @@ class SceneGraphAgent(BaseAgent):
                         if step_forced and step == self.max_steps - 1:
                             self.forced_answer_last_step = True
 
-                    # Base fix 1: read the RELATIONS: list at the end of the tool reply and cut it out
-                    # of the text the planner and the answer step see (they get the same prose as before).
-                    list_triplets, list_found = None, False
-                    if self.reply_relation_list and action.function_name in ("overview", "skim", "focus") and isinstance(outcome, str):
-                        from .harness.reply_list import split_relation_list
-                        prose, list_triplets, list_found = split_relation_list(outcome)
-                        if list_found:
-                            outcome = prose
-                            self.harness_log["relation_list"]["found"] += 1
-                            self.harness_log["relation_list"]["triplets"] += len(list_triplets)
-                        else:
-                            self.harness_log["relation_list"]["missing"] += 1
-
                     if self.verbose:
                         print(f"[STEP {step+1} / {self.max_steps}] OBSERVATION\n{outcome}\n" + "-"*40)
 
@@ -669,23 +647,16 @@ class SceneGraphAgent(BaseAgent):
                         catalog_after = copy.deepcopy(self.anchored_objects)
                         catalog_added_ids = []
 
-                    # Reply triplets: from the in-reply list (base v2), else from the logging-only
-                    # extraction call (Aditi's setting; also the fallback when a reply has no list).
+                    # Reply triplets: only Aditi's logging-only extraction call (the ref run). Version 5
+                    # makes no such call; its never-seen-together check reads the reply text itself.
                     reply_triplets = None
                     triplet_source = None
                     if action.function_name in ("overview", "skim", "focus"):
-                        need_call = self.config.get("log_reply_triplets", True)
-                        if self.reply_relation_list:
-                            if list_found:
-                                reply_triplets, triplet_source = list_triplets, "reply_list"
-                            need_call = (not list_found) and isinstance(outcome, str) and len(outcome.strip()) > 80
-                        if need_call:
+                        if self.config.get("log_reply_triplets", True):
                             try:
                                 from .tools.scenegraph_tools import extract_reply_triplets
                                 reply_triplets = extract_reply_triplets(outcome, self.config)
                                 triplet_source = "extract_call"
-                                if self.reply_relation_list:
-                                    self.harness_log["relation_list"]["fallback_extract_calls"] += 1
                             except Exception as log_exc:
                                 self.log_errors.append({
                                     "video": self.video_id,
@@ -700,14 +671,14 @@ class SceneGraphAgent(BaseAgent):
                                 window=tool_log_meta.get("used_window"),
                                 frame_times=tool_log_meta.get("frame_times"),
                             )
+                        reply_text = tool_log_meta.get("vlm_reply_full")
+                        self.reply_texts.append(str(reply_text if reply_text is not None else (outcome or "")))
                     if action.function_name == "focus":
                         self.harness_log["focus_uses"] += 1
                         if tool_log_meta.get("window_was_clipped"):
                             self.harness_log["focus_clipped"] += 1
                     if action.function_name in ("overview", "skim", "focus"):
                         self.harness_log["frames_sent"] += int(tool_log_meta.get("num_frames") or 0)
-                    if action.function_name == "answer" and isinstance(ans_log, dict):
-                        self.harness_log["answer_guard"] = ans_log.get("harness")
 
                     step_model_calls = drain_recorded_calls()
                     step_extra = {

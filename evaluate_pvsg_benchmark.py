@@ -46,8 +46,7 @@ def parse_args():
     p.add_argument(
         "--split",
         default="val",
-        choices=["val", "train", "all"],
-        help="Dataset split to evaluate (default: val).",
+        help="Split name in the GT file's \"split\" table (val, train, dev80, vidor_tune40, ...; 'all' = every video in the folder). Default: val.",
     )
     p.add_argument(
         "--output_dir",
@@ -141,22 +140,15 @@ def parse_args():
         help="Force re-running already evaluated videos.",
     )
 
-    # ---- Harness base fixes and switches (see docs/HARNESS_RUNBOOK.md)
-    p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (reference switch).")
-    # New base (docs/HARNESS_V2_PLAN.md): in-reply relation list (no extraction call), time rule, honest focus
-    p.add_argument("--base_v2", action="store_true", help="New base: relation list in each tool reply (no extraction call), time rule, honest focus window.")
-    p.add_argument("--time_pad", type=float, default=2.0, help="Base time rule: widen every final span by this many seconds on both sides (with --base_v2; 0 = off).")
-    # Switches, each tested alone on the new base
-    p.add_argument("--static_prior", action="store_true", help="S1: spatial/state relations (on, next to, wearing, ...) span the whole video.")
-    p.add_argument("--spatial_evidence", type=int, default=0, help="S2: keep a spatial/state relation only if the tool replies reported it at least N times (0 = off; plan: 3).")
-    p.add_argument("--answer_guard", action="store_true", help="S3: remove final relations that no tool reply reported.")
-    p.add_argument("--focus_check", type=int, default=0, help="S4: at most N code-chosen one-call checks of doubtful action relations after the answer (0 = off; plan: 2).")
-    p.add_argument("--output_rules", action="store_true", help="S5: drop 'others' relations and fix passive direction.")
-    p.add_argument("--predicate_definitions", action="store_true", help="S10: short definitions of relation words that get mixed up, in the skim/focus/answer prompts.")
-    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "learned"], help="Switch: how overview/skim pick frames.")
-    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same frame count as uniform; adaptive = count follows the busy moments.")
-    p.add_argument("--frame_scorer", default=None, help="Path to the learned frame scorer JSON (for --frame_select learned).")
-    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan (auto = CLIP if installed, else pixels).")
+    # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"; docs/HARNESS_RUNBOOK.md)
+    p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (Aditi's switch; capped at 8 photos).")
+    p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
+    p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: turn the never-seen-together check off (ablation).")
+    p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer (0 = off).")
+    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores"], help="How overview/skim pick photos: uniform, scout (change peaks), scores (S7/S8 score files).")
+    p.add_argument("--frame_scores_dir", default=None, help="Folder of per-video score files <video_id>.json (for --frame_select scores).")
+    p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same photo count as uniform (use this).")
+    p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan used by scout.")
     return p.parse_args()
 
 
@@ -185,7 +177,13 @@ def find_dataset_videos(
     dataset_root: Path, gt_data: dict, dataset_name: str, split: str
 ) -> list[tuple[str, Path]]:
     split_dict = gt_data.get("split", {}).get(dataset_name, {})
-    val_ids = set(split_dict.get(split, []))
+    if split == "all":
+        val_ids = {v for ids in split_dict.values() for v in ids}
+    else:
+        if split not in split_dict:
+            print(f"Warning: split {split!r} not in the GT file for {dataset_name} "
+                  f"(it has: {sorted(split_dict)})")
+        val_ids = set(split_dict.get(split, []))
     vdir = dataset_root / dataset_name / "videos"
     if not vdir.is_dir():
         print(f"Warning: Directory not found: {vdir}")
@@ -276,17 +274,15 @@ def run_video_job(job_args):
     if args_dict.get("vocab_mode"):
         cmd.extend(["--vocab_mode", args_dict["vocab_mode"]])
     cmd.extend(["--frame_sampling_factor", str(args_dict.get("frame_sampling_factor", 1))])
-    for flag in ("base_v2", "static_prior", "answer_guard", "output_rules", "predicate_definitions"):
+    for flag in ("base_v5", "no_seen_check"):
         if args_dict.get(flag):
             cmd.append(f"--{flag}")
-    cmd.extend(["--time_pad", str(args_dict.get("time_pad", 2.0))])
-    cmd.extend(["--spatial_evidence", str(int(args_dict.get("spatial_evidence") or 0))])
     cmd.extend(["--focus_check", str(int(args_dict.get("focus_check") or 0))])
     cmd.extend(["--frame_select", args_dict.get("frame_select") or "uniform"])
     cmd.extend(["--frame_budget", args_dict.get("frame_budget") or "matched"])
     cmd.extend(["--scan_features", args_dict.get("scan_features") or "auto"])
-    if args_dict.get("frame_scorer"):
-        cmd.extend(["--frame_scorer", str(args_dict["frame_scorer"])])
+    if args_dict.get("frame_scores_dir"):
+        cmd.extend(["--frame_scores_dir", str(args_dict["frame_scores_dir"])])
     if args_dict.get("verbose"):
         cmd.append("--verbose")
 
@@ -495,6 +491,17 @@ def main():
         print("No videos to evaluate. Exiting.")
         return
 
+    if args.frame_select == "scores":
+        # every video needs its score file (S7 or S8), else the run would silently use even photos
+        if not args.frame_scores_dir:
+            raise SystemExit("--frame_select scores needs --frame_scores_dir <folder of <video_id>.json>")
+        sdir = Path(args.frame_scores_dir).expanduser().resolve()
+        missing = [p.stem for vids in video_plan.values() for _, p in vids if not (sdir / f"{p.stem}.json").is_file()]
+        if missing:
+            raise SystemExit(f"{len(missing)} of {total_all_videos} videos have no score file in {sdir} "
+                             f"(first: {missing[:5]}). Make them first (s8_frame_scorer/export_scores.py).")
+        args.frame_scores_dir = str(sdir)
+
     output_dir = Path(args.output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -540,19 +547,14 @@ def main():
         "max_steps": args.max_steps,
         "scenegraph_focus_max_seconds": 4.0,
         "frame_sampling_factor": args.frame_sampling_factor,
-        "base_v2": bool(args.base_v2),
-        "reply_relation_list": bool(args.base_v2),
-        "time_pad": float(args.time_pad) if args.base_v2 else 0.0,
-        "honest_focus": bool(args.base_v2),
-        "static_prior": bool(args.static_prior),
-        "spatial_evidence": int(args.spatial_evidence or 0),
-        "answer_guard": bool(args.answer_guard),
+        "base_v5": bool(args.base_v5),
+        "seen_check": bool(args.base_v5 and not args.no_seen_check),
+        "honest_focus": bool(args.base_v5),
+        "overview_num_frames": 8 if args.base_v5 else None,
         "focus_check": int(args.focus_check or 0),
-        "output_rules": bool(args.output_rules),
-        "predicate_definitions": bool(args.predicate_definitions),
         "frame_select": args.frame_select,
+        "frame_scores_dir": args.frame_scores_dir,
         "frame_budget": args.frame_budget,
-        "frame_scorer": args.frame_scorer,
         "scan_features": args.scan_features,
         "system_prompt_file_present": (Path(__file__).resolve().parent / "config" / "prompts_scenegraph.yaml").is_file(),
         "tiou_thresholds": args.tiou_thresholds,
@@ -560,7 +562,7 @@ def main():
         "pure_react": bool(args.pure_react),
         "entity_anchored": bool(args.entity_anchored),
         "vocab_mode": resolved_vocab_mode,
-        "log_reply_triplets": not bool(args.base_v2),
+        "log_reply_triplets": not bool(args.base_v5),
         "num_workers": num_workers,
         "limit_per_dataset": args.limit_per_dataset,
     }

@@ -1,25 +1,26 @@
-"""Frame choice switches: --frame_select scout | learned.
+"""Frame choice switches: --frame_select scout | scores (version 5).
 
-Both methods start from a cheap scan of the video at 1 frame per second (no VLM call):
-  features : CLIP image embeddings if open_clip or transformers+torch is installed, else small
-             pixel features (16x16 grey thumbnail + colour histogram). The choice is logged.
-  busy     : 1 - similarity of a second to its neighbours (how much changes there)
-  scenes   : a cut where similarity to the previous second drops far below normal
+uniform (default): photos evenly spread over the window, as in Aditi's agent.
 
-Scout ("hand-made busy score"):
-  peaks    = seconds whose busy score is above mean + 2 spread (local maxima)
+scout (S7 starting point, hand-made, no training):
+  a cheap 1 fps scan (CLIP if installed, else small pixel features); busy = 1 - similarity of a
+  second to its neighbours; peaks = busy above mean + 2 spread.
   overview = first and last second, the middle of every scene, then the top peaks
-  skim     = window start and end, 3 frames around each peak (-0.5 s, 0, +0.5 s),
-             no near-duplicates, and at least one frame every 15 s (safety)
-Learned:
-  same selection, but the per-second score comes from a tiny logistic model trained on PVSG
-  train videos (dev videos excluded) to predict where relations start, end or are short
-  (tools/harness/train_frame_scorer.py).
+  skim     = window start and end, 3 frames around each peak (-0.5 s, 0, +0.5 s), no
+             near-duplicates, and at least one frame every 15 s (safety)
 
-Budget: "matched" keeps exactly the number of frames uniform sampling would send (fair
-comparison); "adaptive" lets the number follow the busy moments (capped at 2x uniform).
-Start/end coverage is built in: the first and last second are always selected for overview,
-and window ends for skim (Test 1: misses in the start third 15%, end third 19%, middle 4%).
+scores (S7 or S8): one score file per video, <frame_scores_dir>/<video_id>.json:
+  {"video_id": "...", "fps": 1, "t0": 0.5,            # value i is about time t0 + i / fps
+   "boundary": [...],                                  # chance a relation starts/ends here
+   "short": [...], "active": [...],                    # optional
+   "source": "s8 stage vidor100+pvsg100"}               # free text, logged
+  (a file with one list called "score" also works, e.g. Aditi's S7 action peaks)
+  Selection with the SAME number of photos as uniform (matched budget):
+    1. coverage: half the photos evenly spread, both window ends included
+    2. peaks of boundary (+ 0.5 x short), best first, at least 2 s apart: two photos per peak,
+       0.5 s before and 0.5 s after, so the agent sees the moment before and after the change
+    3. any photos left: the middle of the biggest gap
+  Focus is not changed (8 photos in <= 4 s are already 0.5 s apart).
 """
 from __future__ import annotations
 
@@ -148,23 +149,15 @@ def base_scan(vr, scan_features: str = "auto", scan_fps: float = 1.0) -> dict:
     }
 
 
-def finish_scan(base: dict, method: str, budget: str = "matched", scorer=None) -> dict:
-    """Add the per-second score used for selection. method: scout | learned."""
-    method = (method or "scout").lower()
+def finish_scan(base: dict, method: str = "scout", budget: str = "matched") -> dict:
+    """Add the per-second score used by scout (the busy score)."""
     scan = dict(base)
-    score = np.asarray(base["busy"], dtype=float)
-    scorer_info = None
-    if method == "learned":
-        model = load_scorer(scorer) if isinstance(scorer, (str, Path)) or scorer is None else scorer
-        score = score_with_model(model, base["times"], base["busy"], base["sim_prev"], base["cuts"], base["duration"])
-        scorer_info = {"path": str(scorer) if isinstance(scorer, (str, Path)) else "in-memory",
-                       "features": model.get("features")}
     scan.update({
-        "score": np.asarray(score, dtype=float).tolist(),
+        "score": np.asarray(base["busy"], dtype=float).tolist(),
         "budget": (budget or "matched").lower(),
-        "method": method,
-        "summary": {"method": method, "features": base.get("features"), "scan_frames": len(base["times"]),
-                    "scenes": len(base["scenes"]), "scorer": scorer_info},
+        "method": "scout",
+        "summary": {"method": "scout", "features": base.get("features"), "scan_frames": len(base["times"]),
+                    "scenes": len(base["scenes"])},
     })
     return scan
 
@@ -172,47 +165,91 @@ def finish_scan(base: dict, method: str, budget: str = "matched", scorer=None) -
 def scan_video(vr, config: dict) -> dict:
     """1 fps scan used by the agent for the whole video."""
     base = base_scan(vr, config.get("scan_features", "auto"), float(config.get("scan_fps", 1.0)))
-    return finish_scan(base, config.get("frame_select"), config.get("frame_budget", "matched"), config.get("frame_scorer"))
+    return finish_scan(base, "scout", config.get("frame_budget", "matched"))
 
 
-# ------------------------------------------------------------------ learned scorer
-def per_second_features(times, busy, sim_prev, cuts, duration):
-    """Features for the learned scorer (same at train and run time)."""
-    t = np.asarray(times, dtype=float)
-    b = np.asarray(busy, dtype=float)
-    sp = np.asarray(sim_prev, dtype=float)
-    n = len(t)
-    bl = np.concatenate([[b[0]], b[:-1]]) if n else b
-    br = np.concatenate([b[1:], [b[-1]]]) if n else b
-    z = (b - b.mean()) / (b.std() + 1e-6) if n else b
-    pos = t / max(duration, 1e-6)
-    cut_near = np.array([any(abs(x - c) <= 1.0 for c in cuts) for x in t], dtype=float)
-    first = (t <= 3.0).astype(float)
-    last = (t >= duration - 3.0).astype(float)
-    cols = {
-        "busy": b, "busy_z": z, "busy_left": bl, "busy_right": br, "change_prev": 1.0 - sp,
-        "pos": pos, "pos_sq": pos ** 2, "start_third": (pos < 1 / 3).astype(float),
-        "end_third": (pos > 2 / 3).astype(float), "first_3s": first, "last_3s": last,
-        "cut_near": cut_near, "log_duration": np.full(n, math.log1p(duration)),
-    }
-    names = list(cols)
-    return np.stack([cols[k] for k in names], axis=1) if n else np.zeros((0, len(names))), names
+# ------------------------------------------------------------------ score files (S7 / S8)
+BRACKET = 0.5     # seconds before and after a predicted boundary
+PEAK_GAP = 2.0    # seconds between two peaks
 
 
-def load_scorer(path):
-    if not path:
-        raise ValueError("--frame_select learned needs --frame_scorer <path to frame_scorer.json>")
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def load_score_scan(scores_dir, video_id: str, duration: float, config: dict | None = None) -> dict:
+    """Read <scores_dir>/<video_id>.json. A missing or broken file falls back to uniform photos
+    (logged in harness_log.json -> frame_scan, so a run can be checked afterwards)."""
+    path = Path(scores_dir or ".") / f"{video_id}.json"
+    summary = {"method": "scores", "file": str(path), "missing": False}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        key = "boundary" if "boundary" in d else "score"
+        score = np.asarray(d[key], dtype=float)
+        if "short" in d and key == "boundary" and len(d["short"]) == len(score):
+            score = score + 0.5 * np.asarray(d["short"], dtype=float)
+        fps = float(d.get("fps", 1.0) or 1.0)
+        t0 = float(d.get("t0", 0.5 / fps))
+        times = (t0 + np.arange(len(score)) / fps).tolist()
+        summary.update({"source": d.get("source"), "seconds": len(score), "key": key})
+        return {"method": "scores", "times": times, "score": score.tolist(), "duration": float(duration),
+                "budget": "matched", "summary": summary}
+    except Exception as exc:  # never crash the video
+        summary.update({"missing": True, "error": f"{type(exc).__name__}: {exc}"})
+        print(f"warning: no usable frame score file for {video_id}: {exc} (uniform photos used)")
+        return {"method": "uniform_fallback", "summary": summary}
 
 
-def score_with_model(model, times, busy, sim_prev, cuts, duration):
-    X, names = per_second_features(times, busy, sim_prev, cuts, duration)
-    if names != model["features"]:
-        raise ValueError("frame scorer was trained with other features; retrain it")
-    mu, sd = np.asarray(model["mean"]), np.asarray(model["std"])
-    w, b0 = np.asarray(model["weights"]), float(model["bias"])
-    zx = (X - mu) / np.where(sd > 0, sd, 1.0)
-    return 1.0 / (1.0 + np.exp(-(zx @ w + b0)))
+def score_peaks(times, score, lo, hi, min_gap=PEAK_GAP):
+    """Local maxima inside [lo, hi] above the window mean + 0.5 spread, best first, >= min_gap apart."""
+    t, s = np.asarray(times, dtype=float), np.asarray(score, dtype=float)
+    m = np.where((t >= lo) & (t <= hi))[0]
+    if len(m) < 3:
+        return []
+    w = s[m]
+    thr = w.mean() + 0.5 * w.std()
+    cand = []
+    for i in m:
+        left = s[i - 1] if i > 0 else -np.inf
+        right = s[i + 1] if i + 1 < len(s) else -np.inf
+        if s[i] > thr and s[i] >= left and s[i] >= right:
+            cand.append((float(s[i]), float(t[i])))
+    cand.sort(reverse=True)
+    out = []
+    for _, x in cand:
+        if all(abs(x - y) >= min_gap for y in out):
+            out.append(x)
+    return out
+
+
+def plan_times_scores(scan: dict, lo: float, hi: float, n: int):
+    """Matched budget: coverage half, bracketed peaks, then fill the biggest gaps."""
+    n = max(1, int(n))
+    lo, hi = float(lo), float(hi)
+    if n == 1 or hi - lo <= MIN_GAP:
+        return [(lo + hi) / 2], {"peaks": 0, "selected": 1, "uniform_count": n}
+    sel = []
+    n_cov = max(2, int(math.ceil(n / 2)))
+    for x in np.linspace(lo, hi, n_cov):
+        _add(sel, x, lo, hi)
+    peaks = score_peaks(scan["times"], scan["score"], lo, hi)
+    used = 0
+    for p in peaks:
+        room = n - len(sel)
+        if room <= 0:
+            break
+        added = False
+        if room >= 2:
+            added = _add(sel, p - BRACKET, lo, hi) | _add(sel, p + BRACKET, lo, hi)
+        if not added and len(sel) < n:
+            added = _add(sel, p, lo, hi)
+        used += int(added)
+    while len(sel) < n:
+        xs = sorted(sel)
+        gaps = [(b - a, a, b) for a, b in zip(xs, xs[1:])]
+        if not gaps:
+            break
+        g, a, b = max(gaps)
+        if g < 2 * MIN_GAP or not _add(sel, (a + b) / 2, lo, hi):
+            break
+    sel = sorted(sel)
+    return sel, {"peaks": len(peaks), "peaks_used": used, "selected": len(sel), "uniform_count": n}
 
 
 # ------------------------------------------------------------------ selection
@@ -244,7 +281,7 @@ def plan_times(scan: dict, lo: float, hi: float, n_uniform: int, kind: str):
     """Return (times, info). kind: overview | skim."""
     times, score = scan["times"], scan["score"]
     budget = scan.get("budget", "matched")
-    k_std = 2.0 if scan.get("method") == "scout" else 1.0
+    k_std = 2.0
     must, ranked = [], []
     # overview frames must be spread out: gap grows with the span (skim keeps 0.4 s)
     gap = max(MIN_GAP, (hi - lo) / (3.0 * max(n_uniform, 1))) if kind == "overview" else MIN_GAP
@@ -309,6 +346,12 @@ def plan_times(scan: dict, lo: float, hi: float, n_uniform: int, kind: str):
 def select_indices(scan: dict, vr, lo: float, hi: float, n_uniform: int, kind: str, config: dict):
     fps = float(vr.get_avg_fps())
     n = len(vr)
-    times, _ = plan_times(scan, float(lo), float(hi), int(n_uniform), kind)
+    method = scan.get("method")
+    if method == "scores":
+        times, _ = plan_times_scores(scan, float(lo), float(hi), int(n_uniform))
+    elif method == "scout":
+        times, _ = plan_times(scan, float(lo), float(hi), int(n_uniform), kind)
+    else:  # uniform fallback (missing score file)
+        times = list(np.linspace(float(lo), float(hi), max(1, int(n_uniform))))
     idx = sorted({int(min(max(round(t * fps), 0), n - 1)) for t in times})
     return np.asarray(idx, dtype=int)

@@ -1,15 +1,8 @@
-"""Ledger of what the tool replies reported, used by the harness v2 switches.
+"""Ledger of what the tool replies reported (Aditi's logging-only extraction call, ref runs only).
 
-Plain code, no model call. The ledger collects every reply triplet (from the in-reply
-RELATIONS: list with --base_v2, or from Aditi's logging-only extraction call), with merged times
-and the number of mentions. It is used to:
-  S2 spatial evidence : count how often a spatial relation was reported (post.py)
-  S3 answer guard     : remove final relations that no tool reply reported (map_and_guard_graph)
-  S4 focus checks     : find doubtful action relations (reported once) (focus_check.py)
-Names are only MATCHED here (spelling, plural, verb form, people words: VocabMapper). The output
-is never renamed: the old name mapping (B3) and its batched model call were removed, since
-98-99% of final words were already PVSG words on dev80 and renaming changed 0.01 objects per video.
-The old reply memory (B2) and "to verify" list (B1) were removed as well (see docs/HARNESS_V2_PLAN.md).
+Plain code, no model call. Version 5 makes no extraction call, so in version 5 runs the ledger
+stays empty; it is kept for reading and replaying the older runs (merged times and the number of
+mentions per reported relation) and for the name matching helpers (spelling, plural, verb form).
 """
 from __future__ import annotations
 
