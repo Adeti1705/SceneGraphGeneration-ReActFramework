@@ -71,15 +71,33 @@ class ClipEmbedder:
         self.model.eval()
 
     def __call__(self, path, n=3):
-        from decord import VideoReader
         from PIL import Image
-        vr = VideoReader(str(path))
-        idx = [int(len(vr) * q) for q in np.linspace(0.25, 0.75, n)]
-        imgs = [self.prep(Image.fromarray(vr[min(i, len(vr) - 1)].asnumpy())) for i in idx]
+        imgs = [self.prep(Image.fromarray(f)) for f in read_photos(path, np.linspace(0.25, 0.75, n))]
         with self.torch.no_grad():
             x = self.model.encode_image(self.torch.stack(imgs).to(self.device)).float()
         x = x / x.norm(dim=-1, keepdim=True)
         return x.cpu().numpy()
+
+
+def read_photos(path, where):
+    """RGB photos at the given fractions of the video (OpenCV only, no decord needed)."""
+    import cv2
+    cap = cv2.VideoCapture(str(path))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if not cap.isOpened() or n <= 0:
+        raise IOError(f"cannot read {path}")
+    out = []
+    for q in where:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, min(n - 1, int(n * float(q))))
+        ok, fr = cap.read()
+        if not ok:  # some files report too many frames: step back to the last readable one
+            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, n - 5))
+            ok, fr = cap.read()
+        if not ok:
+            raise IOError(f"cannot read a photo of {path}")
+        out.append(np.ascontiguousarray(fr[:, :, ::-1]))
+    cap.release()
+    return out
 
 
 def video_path(row, roots, patterns):

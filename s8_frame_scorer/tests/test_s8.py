@@ -137,6 +137,12 @@ def main():
     assert y[2, 1] == 1.0 and y[2, 2] == 0.0 and y[15, 2] == 1.0 and y[15, 1] == 0.0, "short / active / spatial"
     print("labels ok")
 
+    # the near-duplicate check reads real video files (OpenCV, no decord)
+    import dedup as D
+    ph = D.read_photos(tmp / "vidor_video" / "0000/1000.mp4", [0.25, 0.5, 0.75])
+    assert len(ph) == 3 and ph[0].shape == (48, 64, 3), [p.shape for p in ph]
+    print("dedup photo reading ok")
+
     # features: 2 shards, then resume
     roots = ["--root", f"vidor={tmp / 'vidor_video'}", "--root", f"pvsg={tmp / 'pvsg'}", "--root", f"epic={tmp / 'epic'}"]
     feats = out / "features"
