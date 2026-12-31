@@ -8,6 +8,7 @@ from typing import List
 
 from decord import VideoReader
 
+from . import prompts_v6
 from .agent import BaseAgent, extract_actions_from_text, normalize_action_parameters
 from .core import Action, Observation, Trajectory, TrajectoryStep
 from .tools import SCENEGRAPH_TOOL_REGISTRY
@@ -79,6 +80,11 @@ class SceneGraphAgent(BaseAgent):
         # Prompts
         sg_prompts = load_scenegraph_prompts()
         self.system_prompt_template = sg_prompts.get("SCENEGRAPH_SYSTEM_PROMPT", "")
+
+        self.revised = prompts_v6.enabled(config)
+        if self.revised:
+            limit = float(config.get("scenegraph_focus_max_seconds", 4))
+            self.system_prompt_template = prompts_v6.SYSTEM.format(limit=limit)
 
         # LLM config
         self.model_name = config["model_name"]
@@ -154,6 +160,7 @@ class SceneGraphAgent(BaseAgent):
         self.reply_texts = []
         self.harness_log = {
             "settings": {
+                "prompt_version": self.config.get("prompt_version", "v5"),
                 "base_v5": self.base_v5,
                 "honest_focus": self.honest_focus,
                 "seen_check": self.seen_check,
@@ -425,6 +432,8 @@ class SceneGraphAgent(BaseAgent):
     def run(self, query_instruction: str = "Generate a complete spatio-temporal scene graph for this video.") -> Trajectory:
         self.reset()
         self.question = query_instruction
+        if self.revised:
+            query_instruction += "\n" + prompts_v6.GOAL
         subtitles_str = convert_to_free_form_text_representation(self.subtitles, content_type="subtitle")
 
         self.messages.append(
@@ -450,7 +459,14 @@ class SceneGraphAgent(BaseAgent):
             for step in range(self.max_steps):
                 drain_recorded_calls()
                 scheduled_action = self.__scheduled_action(step)
-                if self.pure_react:
+                if self.revised:
+                    if scheduled_action is None:
+                        step_instruction = prompts_v6.STEP.format(step=step + 1, maximum=self.max_steps)
+                    elif scheduled_action.function_name == "answer":
+                        step_instruction = prompts_v6.FINAL
+                    else:
+                        step_instruction = f"Scheduled {scheduled_action.function_name}: {scheduled_action.parameters}"
+                elif self.pure_react:
                     if scheduled_action is not None and scheduled_action.function_name == "answer":
                         step_instruction = (
                             f"Step [{step + 1} / {self.max_steps}] FINAL STEP: "
@@ -493,7 +509,8 @@ class SceneGraphAgent(BaseAgent):
                     )
                     step_instruction += (
                         f"\n\nConfirmed Entity Inventory (Active Catalog):\n{catalog_lines}\n"
-                        "Focus your observations on finding interactions BETWEEN these confirmed IDs."
+                        + ("Use visible features in queries. Keep existing IDs and report new instances."
+                           if self.revised else "Focus your observations on finding interactions BETWEEN these confirmed IDs.")
                     )
 
                 self.messages.append(

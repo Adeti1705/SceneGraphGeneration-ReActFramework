@@ -6,6 +6,7 @@
 #   bash scripts/run_harness_v5.sh list                       # show this help
 #   bash scripts/run_harness_v5.sh setup                      # once: smoke test (no API calls)
 #   bash scripts/run_harness_v5.sh v5_base ref_seen v5_noseen compare5_base     # Step A5: new base (1 agent run + 2 replays)
+#   bash scripts/run_harness_v5.sh v5_prompts compare5_prompts  # revised prompts vs saved uniform V5
 #   bash scripts/run_harness_v5.sh v5_s4                      # Step B5: S4 with the new rules
 #   S7_SCORES=<folder> bash scripts/run_harness_v5.sh v5_s7   # Step B5: Aditi's S7 photo choice (score files)
 #   bash scripts/run_harness_v5.sh v5_s7_scout                # Step B5: built-in change-peak photos (S7 start)
@@ -39,6 +40,7 @@ AGENT=(--model_name "$MODEL" --pure_react --vocab_mode reference --max_steps 10 
 flags_for() {
   case "$1" in
     ref|ref2)     echo "" ;;                                     # Aditi's agent, no flags
+    v5_prompts)   echo "--base_v5 --prompt_version v6" ;;
     v5_base)      echo "--base_v5" ;;
     v5_s4)        echo "--base_v5 --focus_check 2" ;;
     v5_s7_scout)  echo "--base_v5 --frame_select scout" ;;
@@ -48,7 +50,7 @@ flags_for() {
     *) return 1 ;;
   esac
 }
-NAMES="ref ref2 v5_base v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best"
+NAMES="ref ref2 v5_prompts v5_base v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best"
 
 check_clean() {
   # Runs must be on a committed state, so run_info.json names the exact code (git_dirty: false).
@@ -100,6 +102,7 @@ for step in "$@"; do
     compare5_base)
       # ref2 vs ref = luck level; then the check alone, v5 without the check, v5 base
       compare output/harness/compare5_base "$OUT/ref" "$OUT/ref2" "$OUT5/ref_seen" "$OUT5/noseen" "$OUT5/base" ;;
+    compare5_prompts) compare output/harness/compare5_prompts "$OUT5/base" "$OUT5/prompts" ;;
     compare5_switches)
       compare output/harness/compare5_switches "$OUT5/base" "$OUT5/s4" "$OUT5/s7_scout" "$OUT5/s7" "$OUT5/s8" ;;
     compare5_best)

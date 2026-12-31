@@ -142,6 +142,7 @@ def parse_args():
 
     # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"; docs/HARNESS_RUNBOOK.md)
     p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (Aditi's switch; capped at 8 photos).")
+    p.add_argument("--prompt_version", choices=["v5", "v6"], default="v5", help="Use v6 for revised agent prompts; judge unchanged.")
     p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
     p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: turn the never-seen-together check off (ablation).")
     p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer (0 = off).")
@@ -278,6 +279,7 @@ def run_video_job(job_args):
         if args_dict.get(flag):
             cmd.append(f"--{flag}")
     cmd.extend(["--focus_check", str(int(args_dict.get("focus_check") or 0))])
+    cmd.extend(["--prompt_version", args_dict.get("prompt_version", "v5")])
     cmd.extend(["--frame_select", args_dict.get("frame_select") or "uniform"])
     cmd.extend(["--frame_budget", args_dict.get("frame_budget") or "matched"])
     cmd.extend(["--scan_features", args_dict.get("scan_features") or "auto"])
@@ -503,6 +505,11 @@ def main():
         args.frame_scores_dir = str(sdir)
 
     output_dir = Path(args.output_dir).expanduser().resolve()
+    saved = output_dir / "config_used.json"
+    if saved.is_file():
+        previous = json.loads(saved.read_text(encoding="utf-8")).get("prompt_version", "v5")
+        if previous != args.prompt_version:
+            raise SystemExit("Prompt version differs from saved run. Use a separate --output_dir.")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     args_dict = vars(args)
@@ -552,6 +559,7 @@ def main():
         "honest_focus": bool(args.base_v5),
         "overview_num_frames": 8 if args.base_v5 else None,
         "focus_check": int(args.focus_check or 0),
+        "prompt_version": args.prompt_version,
         "frame_select": args.frame_select,
         "frame_scores_dir": args.frame_scores_dir,
         "frame_budget": args.frame_budget,

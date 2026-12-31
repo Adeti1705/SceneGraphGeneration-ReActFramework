@@ -7,6 +7,7 @@ from io import BytesIO
 import numpy as np
 from PIL import Image
 
+from videoseek import prompts_v6
 from videoseek.utils import (
     call_llm_api,
     get_message_content,
@@ -151,18 +152,24 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 
-    prompt_text = (
-        f"Sampled frame timestamps (seconds): {', '.join(timestamps)}\n"
-        f"{_ontology_guidance(config)}\n\n"
-        f"Optional subtitle context (do not use it to assert visible objects or relations):\n{subtitles_str}\n\n"
-        "Task: Build a comprehensive whole-video object inventory from the displayed frames.\n"
-        "1. List EVERY visually distinguishable object, including:\n"
-        "   - Foreground actors and props ('thing' categories, e.g., adult, child, baby, food, cake, candle, cup, toy, phone, dog, cat, etc.).\n"
-        "   - Environment and structural elements ('stuff' and furniture categories, e.g., wall, floor, countertop, table, chair, cabinet, door, fridge, microwave, window, sofa, etc.).\n"
-        "2. Identify distinct multiple instances of the same category (e.g. Adult 1, Adult 2, Child 1, Child 2, Table 1, Cabinet 1, Cake 1) with distinguishing visual attributes (clothing color, position, appearance).\n"
-        "3. Describe prominent static spatial and support relations (e.g. object on table person sitting on chair, cabinet on wall).\n"
-        "Do not assign numeric IDs; the finalizer assigns stable IDs."
-    )
+    if prompts_v6.enabled(config):
+        prompt_text = prompts_v6.visual(
+            prompts_v6.OVERVIEW, f"Whole video: 0–{duration:.1f} s", timestamps,
+            _ontology_guidance(config), subtitles_str,
+        )
+    else:
+        prompt_text = (
+            f"Sampled frame timestamps (seconds): {', '.join(timestamps)}\n"
+            f"{_ontology_guidance(config)}\n\n"
+            f"Optional subtitle context (do not use it to assert visible objects or relations):\n{subtitles_str}\n\n"
+            "Task: Build a comprehensive whole-video object inventory from the displayed frames.\n"
+            "1. List EVERY visually distinguishable object, including:\n"
+            "   - Foreground actors and props ('thing' categories, e.g., adult, child, baby, food, cake, candle, cup, toy, phone, dog, cat, etc.).\n"
+            "   - Environment and structural elements ('stuff' and furniture categories, e.g., wall, floor, countertop, table, chair, cabinet, door, fridge, microwave, window, sofa, etc.).\n"
+            "2. Identify distinct multiple instances of the same category (e.g. Adult 1, Adult 2, Child 1, Child 2, Table 1, Cabinet 1, Cake 1) with distinguishing visual attributes (clothing color, position, appearance).\n"
+            "3. Describe prominent static spatial and support relations (e.g. object on table person sitting on chair, cabinet on wall).\n"
+            "Do not assign numeric IDs; the finalizer assigns stable IDs."
+        )
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -252,23 +259,29 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
             "an accurate match, use it EXACTLY as written. Only use another phrase when no listed predicate is visually accurate.\n"
         )
 
-    prompt_text = (
-        f"Segment Interval: {start_time:.1f}s to {end_time:.1f}s\n"
-        f"Sampled Frame Timestamps: {', '.join(timestamps)}\n"
-        f"{_ontology_guidance(config)}\n"
-        f"Query: {query}\n\n"
-        f"Optional subtitle context (do not treat as visual evidence):\n{subtitles_str}\n\n"
-        "Task: Find ALL visually supported relationships in this interval, including:\n"
-        "1. Static spatial, contact, and support relations involving objects, persons, and environment/furniture (e.g., 'on', 'next to', 'sitting on', 'standing on', 'in', 'in front of', 'wearing').\n"
-        "   - For EVERY object that is resting or placed on a surface report the support relation `on` with the full interval where the placement is constant. These persistent support relations are mandatory, not optional.\n"
-        "2. Dynamic action and interaction relations (e.g., 'holding', 'pointing to', 'picking', 'touching', 'eating', 'opening', 'talking to', 'carrying', etc.).\n"
-        "3. Any newly appearing objects (both foreground 'things' and background/structural 'stuff') and distinct instances of the same category (e.g., Adult 1, Adult 2, Child 1).\n\n"
-        "For each candidate, report:\n"
-        "- Subject category and distinguishing attributes (or instance identifier)\n"
-        f"{pred_instruction}"
-        "- Object category and distinguishing attributes (or instance identifier)\n"
-        "- Temporal bounds in seconds: For ongoing/static relations, span across the timestamps where they co-exist in that state. For transient actions, tightly bound start/end to the specific timestamps where the action occurs. Keep discontinuous intervals separate."
-    )
+    if prompts_v6.enabled(config):
+        prompt_text = prompts_v6.visual(
+            prompts_v6.SKIM, f"Segment Interval: {start_time:.1f}–{end_time:.1f} s", timestamps,
+            _ontology_guidance(config), subtitles_str, query,
+        )
+    else:
+        prompt_text = (
+            f"Segment Interval: {start_time:.1f}s to {end_time:.1f}s\n"
+            f"Sampled Frame Timestamps: {', '.join(timestamps)}\n"
+            f"{_ontology_guidance(config)}\n"
+            f"Query: {query}\n\n"
+            f"Optional subtitle context (do not treat as visual evidence):\n{subtitles_str}\n\n"
+            "Task: Find ALL visually supported relationships in this interval, including:\n"
+            "1. Static spatial, contact, and support relations involving objects, persons, and environment/furniture (e.g., 'on', 'next to', 'sitting on', 'standing on', 'in', 'in front of', 'wearing').\n"
+            "   - For EVERY object that is resting or placed on a surface report the support relation `on` with the full interval where the placement is constant. These persistent support relations are mandatory, not optional.\n"
+            "2. Dynamic action and interaction relations (e.g., 'holding', 'pointing to', 'picking', 'touching', 'eating', 'opening', 'talking to', 'carrying', etc.).\n"
+            "3. Any newly appearing objects (both foreground 'things' and background/structural 'stuff') and distinct instances of the same category (e.g., Adult 1, Adult 2, Child 1).\n\n"
+            "For each candidate, report:\n"
+            "- Subject category and distinguishing attributes (or instance identifier)\n"
+            f"{pred_instruction}"
+            "- Object category and distinguishing attributes (or instance identifier)\n"
+            "- Temporal bounds in seconds: For ongoing/static relations, span across the timestamps where they co-exist in that state. For transient actions, tightly bound start/end to the specific timestamps where the action occurs. Keep discontinuous intervals separate."
+        )
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -344,17 +357,23 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 
-    prompt_text = (
-        f"Short Clip Interval: {start_time:.1f}s to {end_time:.1f}s\n"
-        f"Sampled Frame Timestamps: {', '.join(timestamps)}\n"
-        f"{_ontology_guidance(config)}\n"
-        f"Query: {query}\n\n"
-        f"Optional subtitle context (do not treat as visual evidence):\n{subtitles_str}\n\n"
-        "Task: Verify the queried object instances and relationship against the displayed frames.\n"
-        "1. Accurately verify static spatial/contact relations (e.g., 'on', 'next to', 'sitting on', 'standing on', 'in', 'in front of', 'wearing') or dynamic action relations ('holding', 'touching', 'pointing to', 'eating', 'picking', etc.).\n"
-        "2. Specifically describe the subject and object (including furniture/structural 'stuff' like table, chair, countertop, wall, or specific persons/props).\n"
-        "3. Cite the exact sample timestamps supporting the relation. Provide tight start/end bounds in seconds based on visible evidence (do not guess beyond the observed timestamps). If unverified, report unverified."
-    )
+    if prompts_v6.enabled(config):
+        prompt_text = prompts_v6.visual(
+            prompts_v6.FOCUS, f"Short Clip Interval: {start_time:.1f}–{end_time:.1f} s", timestamps,
+            _ontology_guidance(config), subtitles_str, query,
+        )
+    else:
+        prompt_text = (
+            f"Short Clip Interval: {start_time:.1f}s to {end_time:.1f}s\n"
+            f"Sampled Frame Timestamps: {', '.join(timestamps)}\n"
+            f"{_ontology_guidance(config)}\n"
+            f"Query: {query}\n\n"
+            f"Optional subtitle context (do not treat as visual evidence):\n{subtitles_str}\n\n"
+            "Task: Verify the queried object instances and relationship against the displayed frames.\n"
+            "1. Accurately verify static spatial/contact relations (e.g., 'on', 'next to', 'sitting on', 'standing on', 'in', 'in front of', 'wearing') or dynamic action relations ('holding', 'touching', 'pointing to', 'eating', 'picking', etc.).\n"
+            "2. Specifically describe the subject and object (including furniture/structural 'stuff' like table, chair, countertop, wall, or specific persons/props).\n"
+            "3. Cite the exact sample timestamps supporting the relation. Provide tight start/end bounds in seconds based on visible evidence (do not guess beyond the observed timestamps). If unverified, report unverified."
+        )
 
     content = _format_visual_content(frames, timestamps, prompt_text, config)
 
@@ -838,6 +857,8 @@ def extract_reply_triplets(reply_text: str, config: dict) -> list:
         },
         {"role": "user", "content": reply_text},
     ]
+    if prompts_v6.enabled(config):
+        prompt[0]["content"] = prompts_v6.EXTRACT
     try:
         resp = call_llm_api(
             messages=prompt,
@@ -935,6 +956,8 @@ def extract_anchored_catalog(overview_text: str, object_categories: dict, config
         },
     ]
 
+    if prompts_v6.enabled(config):
+        clean_prompt[0]["content"] = prompts_v6.CATALOG + "\n" + naming_rule
     try:
         response = call_llm_api(
             messages=clean_prompt,
@@ -1022,6 +1045,8 @@ def update_anchored_catalog_from_observation(
         },
     ]
 
+    if prompts_v6.enabled(config):
+        clean_prompt = prompts_v6.messages(prompts_v6.UPDATE, f"Catalog: {json.dumps(existing_catalog)}\n{ref_cat_line}Observation: {obs_slice}")
     try:
         response = call_llm_api(
             messages=clean_prompt,
@@ -1183,6 +1208,10 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
         }
     ]
 
+    if prompts_v6.enabled(config):
+        clean_prompt = prompts_v6.answer(video_id, meta, _ontology_guidance(config),
+                                         observations_summary, anchored_objects)
+
     if is_qwen:
         # Dynamically calculate remaining token budget to strictly stay under vLLM's 16,384 limit
         prompt_char_len = len(clean_prompt[0]["content"]) + len(clean_prompt[1]["content"])
@@ -1251,6 +1280,8 @@ def execute_answer_scenegraph(config: dict, parameters: dict) -> str:
                 ),
             },
         ]
+        if prompts_v6.enabled(config):
+            retry_prompt[-1]["content"] = prompts_v6.REPAIR
         retry_response = call_llm_api(
             messages=retry_prompt,
             model_name=config["model_name"],

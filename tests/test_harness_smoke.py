@@ -175,8 +175,24 @@ def main():
     ref_calls = len(fake.calls)
     print("ref ok; calls:", ref_calls, fake.calls)
 
+    # Same observations, tool contract and budget, separate opt-in wording.
+    revised, revised_traj, model = run(video, {"base_v5": True, "prompt_version": "v6"}, plan)
+    assert revised.messages[0]["role"] == "system"
+    assert "Choose one tool" in revised.messages[0]["content"]
+    assert revised.harness_log["settings"]["prompt_version"] == "v6"
+    overview, skim, focus = model.prompts["vlm"]
+    assert "Map the main phases" in overview
+    assert "Priority question: q" in skim and "these same frames" in skim
+    assert "Resolve only" in focus and "verify picks up knife" in focus
+    assert "Use existing integer IDs" in model.prompts["answer"][0]
+    assert "RELATIONS:" not in skim and revised_traj.final_answer
+    print("revised prompts ok")
+
     # (b) version 5 base
     a, traj, fake = run(video, {"base_v5": True}, plan)
+    assert fake.calls == model.calls
+    assert a.harness_log["frames_sent"] == revised.harness_log["frames_sent"]
+    assert "Map the main phases" not in fake.prompts["vlm"][0]
     hl = a.harness_log
     assert not any(c.startswith("triplet_extract") for c in fake.calls), fake.calls
     assert len(fake.calls) == ref_calls - 3, (len(fake.calls), ref_calls)

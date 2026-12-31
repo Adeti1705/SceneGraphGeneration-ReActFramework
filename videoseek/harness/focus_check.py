@@ -16,6 +16,7 @@ import re
 
 import numpy as np
 
+from .. import prompts_v6
 from .relation_kinds import is_spatial, norm_pred
 
 _TS = r"(\d+(?:\.\d+)?)"
@@ -79,6 +80,8 @@ class FocusChecker:
             "FIRST: <timestamp of the first frame where it is visible, or none>\n"
             "LAST: <timestamp of the last frame where it is visible, or none>"
         )
+        if prompts_v6.enabled(self.config):
+            prompt = prompt.replace("Answer in exactly three lines:", prompts_v6.VERIFY + "\nAnswer in exactly three lines:")
         from ..tools.scenegraph_tools import _format_visual_content
         content = _format_visual_content(frames, [f"{t:.2f}s" for t in times], prompt, self.config)
         resp = self.call(
