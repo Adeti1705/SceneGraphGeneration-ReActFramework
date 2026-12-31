@@ -88,6 +88,7 @@ def parse_args():
     p.add_argument("--verbose", action="store_true", help="Print step logs.")
     # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"; docs/HARNESS_RUNBOOK.md)
     p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
+    p.add_argument("--overview_frames", type=int, default=None, help="With --base_v5: photos in the overview (default 8; 6 = the old count, to test whether 8 makes the planner skim less).")
     p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: keep relations whose subject and object never appear together in one tool reply (ablation).")
     p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer; re-time to the photos that show it, drop only on a clear no (0 = off).")
     p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores"], help="How overview/skim pick photos: uniform (even), scout (hand-made change peaks), scores (per-second score files from S7 or S8).")
@@ -1202,6 +1203,7 @@ def main():
         "pure_react": args.pure_react,
         "entity_anchored": args.entity_anchored,
         "base_v5": args.base_v5,
+        "overview_frames": args.overview_frames,
         "seen_check": bool(args.base_v5 and not args.no_seen_check),
         "focus_check": args.focus_check,
         "frame_select": args.frame_select,

@@ -143,6 +143,7 @@ def parse_args():
     # ---- Harness version 5 (docs/HARNESS_V2_PLAN.md, part "Version 5"; docs/HARNESS_RUNBOOK.md)
     p.add_argument("--frame_sampling_factor", type=int, default=1, help="Frame multiplier for overview/skim/focus (Aditi's switch; capped at 8 photos).")
     p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
+    p.add_argument("--overview_frames", type=int, default=None, help="With --base_v5: photos in the overview (default 8; 6 = the old count).")
     p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: turn the never-seen-together check off (ablation).")
     p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer (0 = off).")
     p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores"], help="How overview/skim pick photos: uniform, scout (change peaks), scores (S7/S8 score files).")
@@ -277,6 +278,8 @@ def run_video_job(job_args):
     for flag in ("base_v5", "no_seen_check"):
         if args_dict.get(flag):
             cmd.append(f"--{flag}")
+    if args_dict.get("overview_frames"):
+        cmd.extend(["--overview_frames", str(int(args_dict["overview_frames"]))])
     cmd.extend(["--focus_check", str(int(args_dict.get("focus_check") or 0))])
     cmd.extend(["--frame_select", args_dict.get("frame_select") or "uniform"])
     cmd.extend(["--frame_budget", args_dict.get("frame_budget") or "matched"])
@@ -550,7 +553,7 @@ def main():
         "base_v5": bool(args.base_v5),
         "seen_check": bool(args.base_v5 and not args.no_seen_check),
         "honest_focus": bool(args.base_v5),
-        "overview_num_frames": 8 if args.base_v5 else None,
+        "overview_num_frames": (args.overview_frames or 8) if args.base_v5 else None,
         "focus_check": int(args.focus_check or 0),
         "frame_select": args.frame_select,
         "frame_scores_dir": args.frame_scores_dir,

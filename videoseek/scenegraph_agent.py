@@ -116,8 +116,9 @@ class SceneGraphAgent(BaseAgent):
         if self.base_v5:
             self.config["log_reply_triplets"] = False   # no secretary call
             self.config["direction_lines"] = True       # S5 as prompt lines in the answer step
-            self.config["overview_num_frames"] = 8      # same as a long skim and a focus
-            self.config["overview_base"] = 8            # (contact-sheet models)
+            ov = int(config.get("overview_frames") or 8)  # 8 = same as a long skim and a focus; --overview_frames 6 tests the old count
+            self.config["overview_num_frames"] = ov
+            self.config["overview_base"] = ov           # (contact-sheet models)
         if self.honest_focus:
             self.config["honest_focus"] = True
         self.frame_scan = None

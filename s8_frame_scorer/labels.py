@@ -14,7 +14,9 @@ Time units (the same conversion as the agent's scorers):
   epic  : EPIC_100_train.csv / EPIC_100_validation.csv, start_timestamp / stop_timestamp
           (HH:MM:SS.ff); subject "person", predicate = verb, object = noun; durations from
           EPIC_100_video_info.csv when present
-  svg2, svg2test: JSON lines (--svg2_labels, --svg2test_labels), one video per line, seconds:
+  svg2test: Aditi's datasets/svg2test_gt.json (the PVSG layout: frame spans at meta fps, end
+          inclusive) can be given directly to --svg2test_labels
+  svg2, svg2test: or JSON lines (--svg2_labels, --svg2test_labels), one video per line, seconds:
           {"video_id": ..., "duration": ..., "relations": [[s, p, o, start, end], ...]}
           (or "relations": [{"subject", "predicate", "object", "start", "end"}, ...]).
           The SVG2 release may use other keys: convert it to this once (it is not checked here).
@@ -141,6 +143,15 @@ def read_epic(epic_dir):
     return {k: (v[0], v[1]) for k, v in out.items()}
 
 
+def read_labels_any(path):
+    """A PVSG-layout JSON (with "data", e.g. svg2test_gt.json) or JSON lines."""
+    if str(path).endswith(".json"):
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("data"), list):
+            return read_pvsg(path)
+    return read_jsonl(path)
+
+
 def read_jsonl(path):
     out = {}
     for line in open(path, encoding="utf-8"):
@@ -211,8 +222,8 @@ def main(argv=None):
     rows = [r for r in read_manifest(a.manifest) if r["role"] in ROLES]
     pvsg = read_pvsg(a.pvsg_json) if a.pvsg_json else {}
     epic = read_epic(a.epic_dir) if a.epic_dir else {}
-    svg2 = read_jsonl(a.svg2_labels) if a.svg2_labels else {}
-    svg2t = read_jsonl(a.svg2test_labels) if a.svg2test_labels else {}
+    svg2 = read_labels_any(a.svg2_labels) if a.svg2_labels else {}
+    svg2t = read_labels_any(a.svg2test_labels) if a.svg2test_labels else {}
     count, missing = Counter(), Counter()
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     with open(a.out, "w", encoding="utf-8") as f:

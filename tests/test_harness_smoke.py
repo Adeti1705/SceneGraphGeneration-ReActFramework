@@ -195,6 +195,12 @@ def main():
     assert "graph_before_harness_post" in a.answer_log and len(a.reply_texts) == 3
     print("v5 base ok; calls:", len(fake.calls), "removed:", hl["post"]["never_seen_together"])
 
+    # (b2) v5 with the old 6-photo overview (--overview_frames 6)
+    a, traj, fake = run(video, {"base_v5": True, "overview_frames": 6}, plan)
+    ov = [s for s in traj.steps if s.action.function_name == "overview"][0]
+    assert ov.extra["num_frames"] == 6 and a.harness_log["settings"]["overview_num_frames"] == 6, ov.extra["num_frames"]
+    print("v5 overview 6 ok")
+
     # (c) v5 without the check
     a, traj, fake = run(video, {"base_v5": True, "seen_check": False}, plan)
     assert ("woman", "holding", "spoon") in rels_of(traj) and a.harness_log["post"] is None

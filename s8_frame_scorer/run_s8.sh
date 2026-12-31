@@ -36,7 +36,8 @@ ROOTS=(--root "pvsg=$PVSG" --root "vidor=$DATA/vidor/video" --root "vidvrd=$DATA
 LABEL_SRC=(--pvsg_json "$PVSG_JSON" --vidor_ann "$DATA/vidor/annotation" --vidvrd_ann "$DATA/vidvrd/annotations"
            --epic_dir "$DATA/epic-kitchens-100-annotations")
 [[ -f "$DATA/svg2/labels.jsonl" ]] && LABEL_SRC+=(--svg2_labels "$DATA/svg2/labels.jsonl")
-[[ -f "$DATA/svg2test/labels.jsonl" ]] && LABEL_SRC+=(--svg2test_labels "$DATA/svg2test/labels.jsonl")
+if [[ -f "$DATA/svg2test/svg2test_gt.json" ]]; then LABEL_SRC+=(--svg2test_labels "$DATA/svg2test/svg2test_gt.json")   # Aditi's file
+elif [[ -f "$DATA/svg2test/labels.jsonl" ]]; then LABEL_SRC+=(--svg2test_labels "$DATA/svg2test/labels.jsonl"); fi
 MAN=$WORK/splits/manifest_final.csv
 FROZEN=$WORK/splits/frozen.json
 FZ=(--frozen "$FROZEN")

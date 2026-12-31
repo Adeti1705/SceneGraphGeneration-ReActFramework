@@ -10,6 +10,7 @@
 #   S7_SCORES=<folder> bash scripts/run_harness_v5.sh v5_s7   # Step B5: Aditi's S7 photo choice (score files)
 #   bash scripts/run_harness_v5.sh v5_s7_scout                # Step B5: built-in change-peak photos (S7 start)
 #   S8_SCORES=<folder> bash scripts/run_harness_v5.sh coverage5 v5_s8   # Step B5: S8 photo choice (score files)
+#   bash scripts/run_harness_v5.sh v5_ov6 compare5_overview  # version 5 with the old 6-photo overview (fewer skims in v5_base?)
 #   bash scripts/run_harness_v5.sh compare5_switches          # each switch vs v5_base
 #   BEST_FLAGS="--focus_check 2" bash scripts/run_harness_v5.sh v5_best compare5_best   # Step C5
 #   bash scripts/run_harness_v5.sh tune_vidor_ref tune_vidor_v5_base ...      # same names on VidOR tune40
@@ -43,12 +44,13 @@ flags_for() {
     v5_s4)        echo "--base_v5 --focus_check 2" ;;
     v5_s7_scout)  echo "--base_v5 --frame_select scout" ;;
     v5_s7)        echo "--base_v5 --frame_select scores --frame_scores_dir ${S7_SCORES:?set S7_SCORES to the folder of S7 score files}" ;;
+    v5_ov6)       echo "--base_v5 --overview_frames 6" ;;          # test: does the 8-photo overview make the planner skim less?
     v5_s8)        echo "--base_v5 --frame_select scores --frame_scores_dir ${S8_SCORES:?set S8_SCORES to the folder of S8 score files}" ;;
     v5_best)      echo "--base_v5 ${BEST_FLAGS:?set BEST_FLAGS to the switches that were KEPT}" ;;
     *) return 1 ;;
   esac
 }
-NAMES="ref ref2 v5_base v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best"
+NAMES="ref ref2 v5_base v5_ov6 v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best"
 
 check_clean() {
   # Runs must be on a committed state, so run_info.json names the exact code (git_dirty: false).
@@ -67,11 +69,13 @@ score() {  # $1 = run folder, $2 = GT file
 run_agent() {
   local name=$1 dir=$2 root=$3 dsets=$4 gt=$5 split=$6 flags
   flags=$(flags_for "$name")
+  local agent=("${AGENT[@]}")
+  [[ $dsets == svg2test ]] && agent=("${agent[@]/reference/none}")   # SVG2test: open vocabulary, never its own labels
   [[ -f "$dir/metrics_report.json" ]] && { echo "=== $name: $dir already scored, skipped"; return 0; }
   check_clean
   echo "=== $name -> $dir ($dsets $split): $flags"
   # shellcheck disable=SC2086
-  "$PY" evaluate_pvsg_benchmark.py "${AGENT[@]}" --dataset_root "$root" --datasets "$dsets" --gt_file "$gt" \
+  "$PY" evaluate_pvsg_benchmark.py "${agent[@]}" --dataset_root "$root" --datasets "$dsets" --gt_file "$gt" \
     --split "$split" --output_dir "$dir" $flags
   score "$dir" "$gt"
 }
@@ -100,6 +104,9 @@ for step in "$@"; do
     compare5_base)
       # ref2 vs ref = luck level; then the check alone, v5 without the check, v5 base
       compare output/harness/compare5_base "$OUT/ref" "$OUT/ref2" "$OUT5/ref_seen" "$OUT5/noseen" "$OUT5/base" ;;
+    compare5_overview)
+      compare output/harness/compare5_overview "$OUT/ref" "$OUT/ref2" "$OUT5/base" "$OUT5/ov6"
+      compare output/harness/compare5_overview_vs_base "$OUT5/base" "$OUT5/ov6" ;;
     compare5_switches)
       compare output/harness/compare5_switches "$OUT5/base" "$OUT5/s4" "$OUT5/s7_scout" "$OUT5/s7" "$OUT5/s8" ;;
     compare5_best)
@@ -131,7 +138,14 @@ for step in "$@"; do
         run_agent ref "output/test5/$ds/ref" "$V5_ROOT" "$ds" "$V5_ROOT/${ds}_gt.json" "$split"
         run_agent v5_best "output/test5/$ds/best" "$V5_ROOT" "$ds" "$V5_ROOT/${ds}_gt.json" "$split"
         compare "output/harness/compare5_test_$ds" "output/test5/$ds/ref" "output/test5/$ds/best"
-      done ;;
+      done
+      if [[ -f ./datasets/svg2test_gt.json ]]; then  # SVG2test: open vocabulary; nothing was ever trained or tuned on it
+        run_agent ref output/test5/svg2test/ref ./datasets svg2test ./datasets/svg2test_gt.json val
+        run_agent v5_best output/test5/svg2test/best ./datasets svg2test ./datasets/svg2test_gt.json val
+        compare output/harness/compare5_test_svg2test output/test5/svg2test/ref output/test5/svg2test/best
+      else
+        echo "no ./datasets/svg2test_gt.json: SVG2test skipped"
+      fi ;;
     *)
       if [[ " $NAMES " == *" $step "* ]]; then
         dir=$OUT5/${step#v5_}; [[ $step == ref || $step == ref2 ]] && dir=$OUT/$step

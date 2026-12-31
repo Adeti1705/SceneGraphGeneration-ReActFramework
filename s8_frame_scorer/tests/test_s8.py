@@ -135,6 +135,13 @@ def main():
     y = L.targets([["a", "next to", "b", 2.0, 4.0], ["a", "kicking", "b", 10.2, 30.0]], 40.0)
     assert y.shape == (40, 3) and y[2, 0] > 0.8 and y[10, 0] > 0.8 and y[20, 0] < 0.01
     assert y[2, 1] == 1.0 and y[2, 2] == 0.0 and y[15, 2] == 1.0 and y[15, 1] == 0.0, "short / active / spatial"
+    # SVG2test labels straight from a PVSG-layout file (Aditi's svg2test_gt.json)
+    sv = tmp / "svg2test_gt.json"
+    sv.write_text(json.dumps({"dataset_name": "svg2test", "data": [{"video_id": "1016_8J41CsGYhNI", "meta": {"fps": 6, "num_frames": 60},
+        "objects": [{"object_id": 1, "category": "girl"}, {"object_id": 2, "category": "kite"}],
+        "relations": [[1, 2, "flying", [[12, 23]]]]}]}))
+    got = L.read_labels_any(sv)["1016_8J41CsGYhNI"]
+    assert abs(got[0] - 10.0) < 1e-6 and got[1][0][3] == 2.0 and abs(got[1][0][4] - 4.0) < 1e-6, got
     print("labels ok")
 
     # the near-duplicate check reads real video files (OpenCV, no decord)

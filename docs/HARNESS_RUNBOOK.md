@@ -115,6 +115,9 @@ S7_SCORES=<folder of S7 score files> bash scripts/run_harness_v5.sh v5_s7
 S8_SCORES=<folder of S8 score files> bash scripts/run_harness_v5.sh coverage5 v5_s8   # coverage5 = offline photo check
 bash scripts/run_harness_v5.sh compare5_switches
 
+# Overview test: version 5 with the old 6-photo overview (v5_base skimmed less: 2.25 vs 2.7 skims per video)
+bash scripts/run_harness_v5.sh v5_ov6 compare5_overview
+
 # Step C5: v5 base + every switch that was KEEP
 BEST_FLAGS="--focus_check 2 --frame_select scores --frame_scores_dir <folder>" bash scripts/run_harness_v5.sh v5_best compare5_best
 ```
@@ -152,7 +155,8 @@ It runs the best version 5 on:
 
 - PVSG val (62 videos);
 - VidOR test200 (a fixed random 200 of VidOR val minus PVSG);
-- VidVRD test (200 videos).
+- VidVRD test (200 videos);
+- SVG2test (100 videos, open vocabulary, with `datasets/svg2test_gt.json` as before). Nothing was ever trained or tuned on it, so it shows how well everything carries over.
 
 It also runs Aditi's agent on VidOR and VidVRD, and compares the two. Nothing is tuned on these.
 
