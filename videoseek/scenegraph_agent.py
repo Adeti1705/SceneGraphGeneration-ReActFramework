@@ -130,6 +130,9 @@ class SceneGraphAgent(BaseAgent):
         if self.frame_select == "scout":
             from .harness.frames import scan_video
             self.frame_scan = scan_video(self.vr, self.config)
+        elif self.frame_select == "dino8":
+            from .harness.dino import load_map
+            self.frame_scan = load_map(self.config["frame_scores_dir"], self.video_id, self.vr)
         elif self.frame_select == "scores":
             from .harness.frames import load_score_scan
             self.frame_scan = load_score_scan(self.config.get("frame_scores_dir"), self.video_id,

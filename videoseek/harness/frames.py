@@ -347,6 +347,9 @@ def select_indices(scan: dict, vr, lo: float, hi: float, n_uniform: int, kind: s
     fps = float(vr.get_avg_fps())
     n = len(vr)
     method = scan.get("method")
+    if method == "dino8":
+        from .dino import sample
+        return sample(scan, fps, n, lo, hi, kind)
     if method == "scores":
         times, _ = plan_times_scores(scan, float(lo), float(hi), int(n_uniform))
     elif method == "scout":

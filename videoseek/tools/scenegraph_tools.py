@@ -144,6 +144,8 @@ def execute_overview_scenegraph(config: dict, parameters: dict) -> str:
     else:
         num_frames = max(1, config.get("frame_sampling_factor", 1) * config.get("overview_base", 4))
 
+    if config.get("frame_select") in ("dino8", "uniform8"):
+        num_frames = min(8, len(vr))
     indices = np.linspace(0, total_frames - 1, num=num_frames, dtype=int)
     frame_scan = parameters.get("_frame_scan")
     if frame_scan is not None:
@@ -240,7 +242,11 @@ def execute_skim_scenegraph(config: dict, parameters: dict) -> str:
             max_skim_frames,
             max(base_frames, int(math.ceil(interval_seconds))),
         )
+    if config.get("frame_select") in ("dino8", "uniform8"):
+        num_frames = min(8, len(vr))
     indices = _sample_indices(vr, start_time, end_time, num_frames)
+    if config.get("frame_select") in ("dino8", "uniform8"):
+        indices = np.unique(indices)
     frame_scan = parameters.get("_frame_scan")
     if frame_scan is not None:
         from ..harness.frames import select_indices
@@ -353,7 +359,11 @@ def execute_focus_scenegraph(config: dict, parameters: dict) -> str:
         )
         num_frames = min(num_frames, total_slice_frames)
 
+    if config.get("frame_select") in ("dino8", "uniform8"):
+        num_frames = min(8, len(vr))
     indices = _sample_indices(vr, start_time, end_time, num_frames)
+    if config.get("frame_select") in ("dino8", "uniform8"):
+        indices = np.unique(indices)
     frames = [vr[idx].asnumpy() for idx in indices]
     timestamps = [f"{idx / fps:.1f}s" for idx in indices]
 

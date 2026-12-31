@@ -300,7 +300,11 @@ def score_single_video_job(job_args):
 
     # Log summary of results
     s_obj = evaluation.get("object_strict", {}).get("recall", 0.0) * 100
-    l_obj = evaluation.get("object_lenient", {}).get("recall", 0.0) * 100
+    if evaluation.get("object_lenient") is None or evaluation.get("lenient") is None:
+        print(f"{video_id}: strict evaluation saved; lenient judge unavailable, retry on resume")
+        return {"dataset": dataset_name, "video_id": video_id, "status": "UNJUDGED",
+                "evaluation": evaluation}
+    l_obj = evaluation["object_lenient"].get("recall", 0.0) * 100
     s_rel = evaluation.get("0.1", {}).get("recall", 0.0) * 100
     l_rel = evaluation.get("lenient", {}).get("0.1", {}).get("recall", 0.0) * 100
 

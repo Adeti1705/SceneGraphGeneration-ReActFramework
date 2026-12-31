@@ -146,7 +146,7 @@ def parse_args():
     p.add_argument("--base_v5", action="store_true", help="Version 5 base: Aditi's prompts, no extraction (secretary) call, no time rule, overview 8 photos, direction lines in the answer prompt, honest focus, never-seen-together check.")
     p.add_argument("--no_seen_check", action="store_true", help="With --base_v5: turn the never-seen-together check off (ablation).")
     p.add_argument("--focus_check", type=int, default=0, help="S4 (new rules): at most N one-call checks of short (<3 s) action relations after the answer (0 = off).")
-    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores"], help="How overview/skim pick photos: uniform, scout (change peaks), scores (S7/S8 score files).")
+    p.add_argument("--frame_select", default="uniform", choices=["uniform", "scout", "scores", "dino8", "uniform8"], help="dino8/ uniform8: fixed eight-frame experiment. Other modes: uniform, scout (change peaks), scores (S7/S8 score files).")
     p.add_argument("--frame_scores_dir", default=None, help="Folder of per-video score files <video_id>.json (for --frame_select scores).")
     p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same photo count as uniform (use this).")
     p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan used by scout.")
@@ -493,10 +493,10 @@ def main():
         print("No videos to evaluate. Exiting.")
         return
 
-    if args.frame_select == "scores":
+    if args.frame_select in ("scores", "dino8"):
         # every video needs its score file (S7 or S8), else the run would silently use even photos
         if not args.frame_scores_dir:
-            raise SystemExit("--frame_select scores needs --frame_scores_dir <folder of <video_id>.json>")
+            raise SystemExit("Selected sampler needs --frame_scores_dir <folder of <video_id>.json>")
         sdir = Path(args.frame_scores_dir).expanduser().resolve()
         missing = [p.stem for vids in video_plan.values() for _, p in vids if not (sdir / f"{p.stem}.json").is_file()]
         if missing:

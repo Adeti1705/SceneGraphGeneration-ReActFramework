@@ -259,6 +259,32 @@ def main():
     assert ov.extra["frame_times"][0] == 0.0 and ov.extra["frame_times"][-1] >= 39.0
     assert any(11 <= t <= 15 or 29 <= t <= 32 for t in ov.extra["frame_times"]), "no busy frame chosen"
     print("scout ok")
+    # S7 dev80: both arms use eight photos and the same uniform focus.
+    from tools.s7.extract import activity
+    from videoseek.harness.dino import probabilities, sample
+    patches = np.zeros((4, 8, 2), dtype=float)
+    patches[:, :, 0] = 1
+    assert not activity(patches).any()
+    patches[2:, 0] = [0, 1]
+    assert list(activity(patches) > 0) == [False, True, True, False]
+    assert np.allclose(probabilities([0, 0], "skim"), [.5, .5])
+    assert np.allclose(probabilities([0, 1], "overview"), [.325, .675])
+    assert np.allclose(probabilities([0, 1], "skim"), [.125, .875])
+    scan = dict(video_id="v", times=list(range(40)), score=b, frames=400,
+                source="facebook/dinov2-small", tau=0.1)
+    assert list(sample(scan, 10, 400, 1, 1.2, "skim")) == [10, 11, 12]
+    (sdir / "v.json").write_text(json.dumps(scan))
+    results = []
+    for method in ("uniform8", "dino8", "dino8"):
+        a, traj, fake = run(video, {"base_v5": True, "frame_select": method,
+                                   "frame_scores_dir": str(sdir)}, plan)
+        shots = {s.action.function_name:s.extra["frame_times"] for s in traj.steps
+                 if s.action.function_name in ("overview", "skim", "focus")}
+        assert len(shots) == 3 and all(len(set(t)) == 8 for t in shots.values()), shots
+        results.append(shots)
+    assert results[1] == results[2]
+    assert results[0]["focus"] == results[1]["focus"]
+    assert all(results[0][k] != results[1][k] for k in ("overview","skim"))
     print("ALL SMOKE TESTS PASSED")
 
 
