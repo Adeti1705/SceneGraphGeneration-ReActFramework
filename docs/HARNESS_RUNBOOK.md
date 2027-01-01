@@ -239,8 +239,9 @@ Explained step by step, with one real video, in `notes/harness_plan_v2/Version7_
    frames, a question each), with the change map, notebook and budget. It reports every frame and
    chooses again, until it answers or the budget is spent. There is no planner call and no answer call.
 6. **Code builds the graph from the notebook:** an action's piece runs half-way to the nearest frame
-   where it is not seen (at most 3 s per side); a state joins across frames until a frame shows it
-   is not there; a single sighting is never thrown away.
+   where it is not seen; a state joins across frames until a frame shows it is not there; a single
+   sighting is never thrown away (it runs half-way to its neighbouring frames). No limit on how far
+   half-way reaches (`--v7_action_cap N` would limit each side of an action to N s; off).
 
 **Pilot:** 40 dev80 videos fixed before any run (`scripts/v7_pilot40.txt`: per source, the 1st, 3rd,
 5th, ... of the sorted ids: 20 VidOR, 10 EPIC, 10 Ego4D).

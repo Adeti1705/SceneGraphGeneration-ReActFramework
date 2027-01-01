@@ -155,6 +155,7 @@ def parse_args():
     p.add_argument("--v7_looks", type=int, default=4, help="Version 7: looks per video, the overview included.")
     p.add_argument("--v7_frame_budget", default="auto", help="Version 7: frames per video (auto = 16 + 0.4 x seconds, 32..72).")
     p.add_argument("--v7_max_frames_per_look", type=int, default=32, help="Version 7: at most this many frames in one call.")
+    p.add_argument("--v7_action_cap", type=float, default=None, help="Version 7: limit each side of an action span to this many seconds (default: none, plain half-way to the neighbouring frames).")
     p.add_argument("--video_list", default=None, help="Only these videos: a text file with one video id per line (# starts a comment), e.g. scripts/v7_pilot40.txt.")
     return p.parse_args()
 
@@ -297,6 +298,8 @@ def run_video_job(job_args):
         cmd.extend(["--v7_looks", str(int(args_dict.get("v7_looks") or 4))])
         cmd.extend(["--v7_frame_budget", str(args_dict.get("v7_frame_budget") or "auto")])
         cmd.extend(["--v7_max_frames_per_look", str(int(args_dict.get("v7_max_frames_per_look") or 32))])
+        if args_dict.get("v7_action_cap"):
+            cmd.extend(["--v7_action_cap", str(float(args_dict["v7_action_cap"]))])
     if args_dict.get("verbose"):
         cmd.append("--verbose")
 
@@ -592,6 +595,7 @@ def main():
         "v7_looks": int(args.v7_looks) if args.v7 else None,
         "v7_frame_budget": args.v7_frame_budget if args.v7 else None,
         "v7_max_frames_per_look": int(args.v7_max_frames_per_look) if args.v7 else None,
+        "v7_action_cap": args.v7_action_cap if args.v7 else None,
     }
     initial_counts = {
         "videos_total": total_all_videos,

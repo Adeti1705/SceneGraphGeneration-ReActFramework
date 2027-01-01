@@ -14,7 +14,8 @@ From these marks, code (never the model) builds the spans:
         no gap over ACTION_JOIN_GAP s between two "yes" frames). It starts half-way between the last
         "no" before it and its first "yes", and ends half-way between its last "yes" and the next
         "no". Without a "no" on a side, half-way to the nearest frame of any kind; at the video
-        edge, the edge. For actions each half-way step is capped at MAX_HALF_GAP s.
+        edge, the edge. No limit on how far half-way reaches (the agreed rule; --v7_action_cap N would
+        limit each side of an action to N s, off by default).
     Rule 2 (states): the same, but "yes" frames are joined across any gap (a state holds until a
         frame shows it is not there), and the half-way steps are not capped.
     Rule 3: a single sighting is never thrown away: a one-frame piece gets a span by Rule 1.
@@ -31,7 +32,7 @@ import re
 from ..harness.relation_kinds import is_spatial, norm_pred
 
 ACTION_JOIN_GAP = 3.0   # s: two "yes" frames of an action further apart than this are separate pieces
-MAX_HALF_GAP = 3.0      # s: an action edge never reaches further than this from a "yes" frame
+MAX_HALF_GAP = None     # s or None: default limit for one side of an action (None = plain half-way)
 ROUGH_GAP = 2.0         # s: an edge is "rough" when the nearest frame beyond it is further than this
 SNAP = 0.5              # s: a reported frame time is matched to a sent frame within this distance
 
@@ -44,8 +45,9 @@ def _eid(x):
 
 
 class Notebook:
-    def __init__(self, duration: float):
+    def __init__(self, duration: float, action_cap=MAX_HALF_GAP):
         self.duration = float(duration)
+        self.action_cap = float(action_cap) if action_cap else None   # None: plain half-way (the agreed rule)
         self.entities = {}          # "E1" -> {"category": str, "looks": str, "look": n}
         self.frames = {}            # t -> {"visible": set, "look": n}
         self.marks = {}             # (s, p, o) -> {t: "yes" | "no" | "unclear"}
@@ -200,13 +202,13 @@ class Notebook:
         ref = no_t if no_t is not None else any_t
         if ref is None:                       # nothing observed beyond this frame: the video edge
             gap = abs(t - edge)
-            if kind == "state" or gap <= MAX_HALF_GAP:
+            if kind == "state" or self.action_cap is None or gap <= self.action_cap:
                 return edge, gap > ROUGH_GAP and kind == "action"
-            return t + sign * MAX_HALF_GAP, True
+            return t + sign * self.action_cap, True
         half = abs(t - ref) / 2.0
         rough = abs(t - ref) > ROUGH_GAP
-        if kind == "action":
-            half = min(half, MAX_HALF_GAP)
+        if kind == "action" and self.action_cap is not None:
+            half = min(half, self.action_cap)
         return t + sign * half, rough
 
     def open_items(self):

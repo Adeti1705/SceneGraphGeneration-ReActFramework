@@ -36,7 +36,7 @@ from ..utils import (
     stop_call_recording,
 )
 from . import prompts
-from .notebook import ACTION_JOIN_GAP, MAX_HALF_GAP, ROUGH_GAP, Notebook
+from .notebook import ACTION_JOIN_GAP, ROUGH_GAP, Notebook
 
 MAX_WINDOWS = 6
 MIN_WIN_FRAMES, MAX_WIN_FRAMES = 3, 10
@@ -92,7 +92,8 @@ class InformedAgentV7:
         n_bb = int(min(16, max(6, round(self.duration / 8.0) + 1)))
         self.n_backbone = int(min(n_bb, self.max_per_look, max(6, self.frames_max // 2)))
 
-        self.notebook = Notebook(self.duration)
+        self.action_cap = float(config["v7_action_cap"]) if config.get("v7_action_cap") else None
+        self.notebook = Notebook(self.duration, action_cap=self.action_cap)
         self.ledger = None                      # (version 5 ledger; not used here)
         self.answer_log: dict = {}
         self.log_errors: list = []
@@ -107,7 +108,8 @@ class InformedAgentV7:
                 "frame_budget_rule": "auto: 16 + 0.4 x seconds, 32..72" if fb == "auto" else f"fixed {self.frames_max}",
                 "max_frames_per_look": self.max_per_look, "max_windows_per_look": MAX_WINDOWS,
                 "backbone_frames": self.n_backbone,
-                "rules": {"action_join_gap_s": ACTION_JOIN_GAP, "action_max_half_gap_s": MAX_HALF_GAP,
+                "rules": {"action_join_gap_s": ACTION_JOIN_GAP,
+                          "action_max_half_gap_s": self.action_cap if self.action_cap else "none (plain half-way)",
                           "rough_gap_s": ROUGH_GAP},
                 "model": config.get("model_name"),
             },

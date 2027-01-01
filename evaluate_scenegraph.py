@@ -100,6 +100,7 @@ def parse_args():
     p.add_argument("--v7_looks", type=int, default=4, help="Version 7: looks per video, the overview included (default 4).")
     p.add_argument("--v7_frame_budget", default="auto", help="Version 7: frames per video; auto = 16 + 0.4 x seconds, between 32 and 72.")
     p.add_argument("--v7_max_frames_per_look", type=int, default=32, help="Version 7: at most this many frames in one call (default 32).")
+    p.add_argument("--v7_action_cap", type=float, default=None, help="Version 7: limit each side of an action span to this many seconds (default: none, plain half-way to the neighbouring frames).")
     return p.parse_args()
 
 
@@ -1222,6 +1223,7 @@ def main():
         "v7_looks": args.v7_looks,
         "v7_frame_budget": args.v7_frame_budget,
         "v7_max_frames_per_look": args.v7_max_frames_per_look,
+        "v7_action_cap": args.v7_action_cap,
     })
 
     # Collect videos

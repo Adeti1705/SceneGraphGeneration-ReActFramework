@@ -109,8 +109,8 @@ def test_notebook_rules():
     look1 = [fr(t, acts1.get(t, []), sit=(t != 78.7)) for t in backbone]
     nb.add_look(look1, backbone, 1)
     p = {k[1]: nb.pieces(k) for k in nb.order}
-    # Rule 3: the one-frame paw shake is kept; each side capped at 3 s (half-gaps would be 3.95 s)
-    assert p["shaking hand with"] == [dict(p["shaking hand with"][0], start=20.6, end=26.6)], p["shaking hand with"]
+    # Rule 3: the one-frame paw shake is kept: half-way to the neighbouring frames 15.7 and 31.5 (no limit)
+    assert p["shaking hand with"] == [dict(p["shaking hand with"][0], start=19.65, end=27.55)], p["shaking hand with"]
     assert p["shaking hand with"][0]["status"] == "seen once"
     # Rule 2: a state seen in every frame runs edge to edge
     assert (p["lying on"][0]["start"], p["lying on"][0]["end"]) == (0.0, 86.6)
@@ -135,6 +135,12 @@ def test_notebook_rules():
     assert nb.open_items() == [] and "ACCEPTED" in nb.render()
     g = nb.to_graph()
     assert len(g["objects"]) == 3 and all(s2 > s1 for r in g["relations_seconds"] for s1, s2 in r[3])
+    # the optional limit (--v7_action_cap 3): at most 3 s on each side
+    nb3 = Notebook(86.6, action_cap=3.0)
+    nb3.add_entities([{"id": "E1", "category": "child"}, {"id": "E2", "category": "dog"}, {"id": "E4", "category": "floor"}], 1)
+    nb3.add_look(look1, backbone, 1)
+    paw = nb3.pieces(("E1", "shaking hand with", "E2"))[0]
+    assert (paw["start"], paw["end"]) == (20.6, 26.6), paw
     print("notebook rules ok")
 
 
