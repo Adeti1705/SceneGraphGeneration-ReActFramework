@@ -33,16 +33,21 @@ def extract(files, model, device):
                 times = data["times"].tolist()
                 frames = int(data["frames"])
             features = []
+            cls_tokens = []
             for offset in range(0, len(rgb), 32):
                 x = torch.from_numpy(rgb[offset:offset+32]).to(device).permute(0, 3, 1, 2)
                 with torch.autocast("cuda", dtype=torch.float16):
                     tokens = model(pixel_values=(x.float() / 255 - mean) / std).last_hidden_state
+                cls_tokens.append(F.normalize(tokens[:, 0].float(), dim=-1).cpu().numpy().astype(np.float16))
                 features.append(F.normalize(tokens[:, 1:].float(), dim=-1).cpu().numpy())
             scores = activity(np.concatenate(features))
+            cls_arr = np.concatenate(cls_tokens, axis=0)
             result = dict(video_id=path.stem, frames=frames, times=times, score=scores.tolist(),
-                          source=MODEL, tau=TAU, revision=getattr(model.config, "_commit_hash", None))
+                          source=MODEL, tau=TAU, cls_dim=int(cls_arr.shape[-1]),
+                          revision=getattr(model.config, "_commit_hash", None))
             Path("/kaggle/working", path.stem + ".json").write_text(json.dumps(result, allow_nan=False))
-            print(device, path.stem, len(times), flush=True)
+            np.savez_compressed(Path("/kaggle/working", path.stem + ".cls.npz"), cls=cls_arr)
+            print(device, path.stem, len(times), f"cls={cls_arr.shape}", flush=True)
 
 
 def main():

@@ -16,8 +16,9 @@ OUTPUT = ROOT / "maps"
 
 
 def metadata(user, root):
+    user = (user or "").strip().lower()
     if not re.fullmatch("[a-z0-9_-]+", user):
-        raise SystemExit("Set KAGGLE_USER to your lowercase Kaggle profile username")
+        raise SystemExit("Set KAGGLE_USER to your Kaggle profile username")
     expected = {vid + ".npz" for _, vid, _ in videos(root)}
     actual = {p.name for p in STAGE.iterdir() if not p.is_symlink() and p.is_file()}
     if actual - {"dataset-metadata.json"} != expected or any(
@@ -37,8 +38,15 @@ def metadata(user, root):
 
 
 def wait(resource, name, success):
-    for _ in range(240):
-        result = subprocess.check_output([CLI, resource, "status", name], text=True).strip()
+    for attempt in range(240):
+        proc = subprocess.run([CLI, resource, "status", name], text=True, capture_output=True)
+        if proc.returncode != 0:
+            if attempt < 6:
+                print(f"Waiting for Kaggle {resource} to register...", flush=True)
+                time.sleep(15)
+                continue
+            raise SystemExit(proc.stderr.strip() or proc.stdout.strip() or f"Kaggle {resource} status failed")
+        result = proc.stdout.strip()
         print(result, flush=True)
         if success in result.lower():
             return
@@ -61,7 +69,7 @@ def main(step, root):
         wait("kernels", kernel, "complete")
         OUTPUT.mkdir(exist_ok=True)
         subprocess.run([CLI, "kernels", "output", kernel, "-p", OUTPUT, "--force",
-                        "--file-pattern", r".*\.json$"], check=True)
+                        "--file-pattern", r".*\.(json|cls\.npz)$"], check=True)
 
 
 if __name__ == "__main__":

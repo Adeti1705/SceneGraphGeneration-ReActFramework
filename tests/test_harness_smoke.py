@@ -273,7 +273,15 @@ def main():
     scan = dict(video_id="v", times=list(range(40)), score=b, frames=400,
                 source="facebook/dinov2-small", tau=0.1)
     assert list(sample(scan, 10, 400, 1, 1.2, "skim")) == [10, 11, 12]
+    # Sequential temporal novelty prevents clumping on a single extreme spike.
+    spiky = [0.0] * 40
+    spiky[20] = 100.0
+    spiky_scan = dict(video_id="v", times=list(range(40)), score=spiky, frames=400,
+                      source="facebook/dinov2-small", tau=0.1)
+    spiky_picks = sample(spiky_scan, 10, 400, 0.0, 39.9, "skim") / 10.0
+    assert len(spiky_picks) == 8 and (spiky_picks[-1] - spiky_picks[0]) > 15.0, spiky_picks
     (sdir / "v.json").write_text(json.dumps(scan))
+    np.savez_compressed(sdir / "v.cls.npz", cls=np.eye(40, 8, dtype=np.float16))
     results = []
     for method in ("uniform8", "dino8", "dino8"):
         a, traj, fake = run(video, {"base_v5": True, "frame_select": method,
