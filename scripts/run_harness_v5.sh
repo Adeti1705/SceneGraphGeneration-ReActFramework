@@ -17,6 +17,14 @@
 #   bash scripts/run_harness_v5.sh tune_vidvrd_ref tune_vidvrd_v5_base ...    # and on VidVRD tune40
 #   BEST_FLAGS="..." REF_VAL=<Aditi's scored val run> FROZEN=<S8 splits/frozen.json> bash scripts/run_harness_v5.sh test5   # Step D5, ONCE
 #
+# Version 7 (the informed agent; docs/HARNESS_RUNBOOK.md, part "Version 7"), on the fixed 40-video pilot list
+# scripts/v7_pilot40.txt (20 VidOR, 10 EPIC, 10 Ego4D of dev80):
+#   bash scripts/run_harness_v5.sh setup7                     # once: V7 tests (no API calls)
+#   bash scripts/run_harness_v5.sh v7 compare7 report7        # run, compare with V5 and V1 on the same 40, write results/v7_pilot40
+#   bash scripts/run_harness_v5.sh publish7                   # commit + push results/v7_pilot40 and the comparison tables
+#   V7_SCORES=<S8 score folder> bash scripts/run_harness_v5.sh v7   # change map from S8 score files instead of the built-in scan
+#   V7_MAX=24 bash scripts/run_harness_v5.sh v7               # if the model refuses 32 images in one call
+#
 # Settings you can change: WORKERS (parallel videos, 1 per API key), MODEL, JUDGE,
 # JUDGE_KEYS (only checked by score_parallel.py; agy needs no real key), ALLOW_DIRTY=1,
 # V5_ROOT (dataset root made by tools/harness/convert_to_pvsg_format.py, default ./datasets_v5).
@@ -28,6 +36,8 @@ GT_FULL="./datasets/PVSG dataset.json"
 V5_ROOT=${V5_ROOT:-./datasets_v5}
 OUT=output/dev
 OUT5=output/dev5
+OUT7=output/dev7
+PILOT=scripts/v7_pilot40.txt
 WORKERS=${WORKERS:-1}
 MODEL=${MODEL:-agy/gemini-4-hydrogen-low}
 JUDGE=${JUDGE:-agy/gemini-helium-low}
@@ -47,10 +57,12 @@ flags_for() {
     v5_ov6)       echo "--base_v5 --overview_frames 6" ;;          # test: does the 8-photo overview make the planner skim less?
     v5_s8)        echo "--base_v5 --frame_select scores --frame_scores_dir ${S8_SCORES:?set S8_SCORES to the folder of S8 score files}" ;;
     v5_best)      echo "--base_v5 ${BEST_FLAGS:?set BEST_FLAGS to the switches that were KEPT}" ;;
+    v7)           echo "--v7 --video_list scripts/v7_pilot40.txt ${V7_SCORES:+--frame_scores_dir $V7_SCORES} ${V7_MAX:+--v7_max_frames_per_look $V7_MAX}" ;;   # version 7 on the 40-video pilot
+    v7_dev80)     echo "--v7 ${V7_SCORES:+--frame_scores_dir $V7_SCORES} ${V7_MAX:+--v7_max_frames_per_look $V7_MAX}" ;;                                       # version 7 on all of dev80
     *) return 1 ;;
   esac
 }
-NAMES="ref ref2 v5_base v5_ov6 v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best"
+NAMES="ref ref2 v5_base v5_ov6 v5_s4 v5_s7_scout v5_s7 v5_s8 v5_best v7 v7_dev80"
 
 check_clean() {
   # Runs must be on a committed state, so run_info.json names the exact code (git_dirty: false).
@@ -97,8 +109,28 @@ compare() {  # $1 = out, $2 = reference, rest = runs
 
 for step in "$@"; do
   case "$step" in
-    list)  sed -n '2,24p' "$0" ;;
+    list)  sed -n '2,30p' "$0" ;;
     setup) "$PY" -m tests.test_harness_smoke ;;
+    setup7) "$PY" -m tests.test_v7 ;;
+    v7)       run_agent v7 "$OUT7/v7" ./datasets vidor,epic_kitchen,ego4d "$GT" dev80 ;;
+    v7_dev80) run_agent v7_dev80 "$OUT7/v7_dev80" ./datasets vidor,epic_kitchen,ego4d "$GT" dev80 ;;
+    compare7)
+      # version 7 against the version 5 base and against Aditi's agent, on the SAME 40 videos
+      [[ -f "$OUT7/v7/metrics_report.json" ]] || { echo "run: bash scripts/run_harness_v5.sh v7"; exit 1; }
+      "$PY" -m tools.harness.compare_runs --reference "$OUT5/base" --runs "$OUT7/v7" --videos "$PILOT" --out output/harness/compare7
+      "$PY" -m tools.harness.compare_runs --reference "$OUT/ref" --runs $(existing "$OUT/ref2" "$OUT5/base" "$OUT7/v7") --videos "$PILOT" --out output/harness/compare7_vs_ref ;;
+    report7)
+      # every step of every video as readable files (steps.md) + the per-video logs, ready to commit
+      "$PY" -m tools.v7.steps_report --run "$OUT7/v7" --ref "$OUT5/base" --videos "$PILOT" --compare output/harness/compare7 --out results/v7_pilot40
+      [[ -d output/harness/compare7_vs_ref ]] && cp output/harness/compare7_vs_ref/results.md results/v7_pilot40/compare_vs_aditi_ref.md
+      [[ -d output/harness/compare7 ]] && cp output/harness/compare7/results.md results/v7_pilot40/compare_vs_v5_base.md
+      true ;;
+    publish7)
+      # commit and push ONLY the results folder (the report refuses to write anything that looks like a key)
+      [[ -f results/v7_pilot40/README.md ]] || { echo "run: bash scripts/run_harness_v5.sh report7"; exit 1; }
+      git add results/v7_pilot40
+      git commit -m "Version 7 pilot results: 40 dev80 videos, every step and notebook" || echo "(nothing new to commit)"
+      git push origin HEAD ;;
     ref_seen)  replay "$OUT/ref" "$OUT5/ref_seen" "$GT" on ;;          # the check alone on Aditi's run
     v5_noseen) replay "$OUT5/base" "$OUT5/noseen" "$GT" off ;;         # v5 base without the check
     compare5_base)

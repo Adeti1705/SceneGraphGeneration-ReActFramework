@@ -216,3 +216,53 @@ Aditi's ref run on dev80 with this split, for reference:
 - **Step C5:** ~2 h.
 - **Tuning sets:** 40 videos, ~1 h per run.
 - **Step D5:** ~12 h with 1 worker (62 + 2 x 200 + 2 x 200 videos).
+
+## Version 7: the informed agent (look and decide)
+
+Explained step by step, with one real video, in `notes/harness_plan_v2/Version7_walkthrough.pdf`
+(kanu2704/svg2-implementation). Code: `videoseek/v7/` (switch `--v7`; every other run is unchanged).
+
+**The pipeline, in order:**
+
+1. **Code measures the change** (no model call): a per-second change signal (the built-in 1 fps scan
+   used by S7 scout, or an S8/S7 score file when `V7_SCORES` is set) becomes the **change map**:
+   strong and weak peaks, quiet stretches, scene cuts.
+2. **Code prepares the start:** backbone frames spread evenly (about one every 8 s, both ends), an
+   empty **notebook**, and the **budget** (default 4 looks, frames = 16 + 0.4 x seconds, 32 to 72).
+3. **Look 1 (overview):** ONE call sees the backbone frames + change map + budget. For every frame
+   it reports the entities it sees and every state and action, registers entities with IDs
+   (E1, E2, ...), and chooses its next move.
+4. **Code writes the notebook:** one mark per relation per frame (yes / no / unclear; "no" = not
+   listed while both entities are visible). It also lists what is OPEN: actions seen in one frame,
+   starts or ends that are still rough.
+5. **Look 2, 3, ...:** ONE call per look checks up to 6 windows the agent chose (start, end, 3 to 10
+   frames, a question each), with the change map, notebook and budget. It reports every frame and
+   chooses again, until it answers or the budget is spent. There is no planner call and no answer call.
+6. **Code builds the graph from the notebook:** an action's piece runs half-way to the nearest frame
+   where it is not seen (at most 3 s per side); a state joins across frames until a frame shows it
+   is not there; a single sighting is never thrown away.
+
+**Pilot:** 40 dev80 videos fixed before any run (`scripts/v7_pilot40.txt`: per source, the 1st, 3rd,
+5th, ... of the sorted ids: 20 VidOR, 10 EPIC, 10 Ego4D).
+
+```bash
+git pull
+bash scripts/run_harness_v5.sh setup7                  # V7 tests, no API calls (about 1 minute)
+bash scripts/run_harness_v5.sh v7 compare7 report7     # run on the 40, score, compare, write results/v7_pilot40
+bash scripts/run_harness_v5.sh publish7                # commit + push results/v7_pilot40
+```
+
+`compare7` compares version 7 with the version 5 base (`output/dev5/base`) and with Aditi's agent
+(`output/dev/ref`) on the same 40 videos (`--videos scripts/v7_pilot40.txt`), with the version 5 rule.
+
+**What `results/v7_pilot40/` holds:** `README.md` (totals, the comparison tables, one line per video
+with a link), and for every video `videos/<source>/<id>/steps.md`: the change map, the start, every
+look (why it was chosen, its windows, the frames shown, what the agent reported for each frame, what
+it accepted, its next move), the notebook after every look, the final graph and the score against
+the human labels, plus `harness_log.json` (every notebook), `trajectory.json` (every prompt and
+reply), `scenegraph_raw.json`, `evaluation.json`, `relation_diagnostics.json`,
+`semantic_alignment.json`, `video_info.json`. The report stops if anything looks like an API key.
+
+**Options:** `--v7_looks` (default 4), `--v7_frame_budget` (auto or a number),
+`--v7_max_frames_per_look` (default 32). If the model refuses many images in one call:
+`V7_MAX=24 bash scripts/run_harness_v5.sh v7` (use a new output folder, or delete `output/dev7/v7` first).

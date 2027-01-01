@@ -150,6 +150,12 @@ def parse_args():
     p.add_argument("--frame_scores_dir", default=None, help="Folder of per-video score files <video_id>.json (for --frame_select scores).")
     p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same photo count as uniform (use this).")
     p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan used by scout.")
+    # ---- Version 7 (docs/HARNESS_RUNBOOK.md, part "Version 7")
+    p.add_argument("--v7", action="store_true", help="Version 7, the informed agent (videoseek/v7): one call per look sees the frames and decides the next look; code keeps the change map, notebook and budget and builds the graph.")
+    p.add_argument("--v7_looks", type=int, default=4, help="Version 7: looks per video, the overview included.")
+    p.add_argument("--v7_frame_budget", default="auto", help="Version 7: frames per video (auto = 16 + 0.4 x seconds, 32..72).")
+    p.add_argument("--v7_max_frames_per_look", type=int, default=32, help="Version 7: at most this many frames in one call.")
+    p.add_argument("--video_list", default=None, help="Only these videos: a text file with one video id per line (# starts a comment), e.g. scripts/v7_pilot40.txt.")
     return p.parse_args()
 
 
@@ -286,6 +292,11 @@ def run_video_job(job_args):
     cmd.extend(["--scan_features", args_dict.get("scan_features") or "auto"])
     if args_dict.get("frame_scores_dir"):
         cmd.extend(["--frame_scores_dir", str(args_dict["frame_scores_dir"])])
+    if args_dict.get("v7"):
+        cmd.append("--v7")
+        cmd.extend(["--v7_looks", str(int(args_dict.get("v7_looks") or 4))])
+        cmd.extend(["--v7_frame_budget", str(args_dict.get("v7_frame_budget") or "auto")])
+        cmd.extend(["--v7_max_frames_per_look", str(int(args_dict.get("v7_max_frames_per_look") or 32))])
     if args_dict.get("verbose"):
         cmd.append("--verbose")
 
@@ -480,6 +491,9 @@ def main():
     video_plan = {}
     for ds in target_datasets:
         vids = find_dataset_videos(dataset_root, gt_data, ds, args.split)
+        if args.video_list:
+            keep_ids = {x.strip() for x in Path(args.video_list).read_text().splitlines() if x.strip() and not x.strip().startswith("#")}
+            vids = [v for v in vids if v[1].stem in keep_ids]
         if args.limit_per_dataset:
             vids = vids[: args.limit_per_dataset]
         video_plan[ds] = vids
@@ -506,6 +520,11 @@ def main():
         args.frame_scores_dir = str(sdir)
 
     output_dir = Path(args.output_dir).expanduser().resolve()
+    saved = output_dir / "config_used.json"
+    if saved.is_file() and not args.no_resume:
+        # never mix version 7 and another agent in one folder (finished videos are skipped on resume)
+        if bool(json.loads(saved.read_text(encoding="utf-8")).get("v7")) != bool(args.v7):
+            raise SystemExit(f"{output_dir} holds a run of the other agent (--v7 differs). Use a separate --output_dir.")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     args_dict = vars(args)
@@ -568,6 +587,11 @@ def main():
         "log_reply_triplets": not bool(args.base_v5),
         "num_workers": num_workers,
         "limit_per_dataset": args.limit_per_dataset,
+        "video_list": args.video_list,
+        "v7": bool(args.v7),
+        "v7_looks": int(args.v7_looks) if args.v7 else None,
+        "v7_frame_budget": args.v7_frame_budget if args.v7 else None,
+        "v7_max_frames_per_look": int(args.v7_max_frames_per_look) if args.v7 else None,
     }
     initial_counts = {
         "videos_total": total_all_videos,

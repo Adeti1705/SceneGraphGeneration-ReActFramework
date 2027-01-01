@@ -70,7 +70,7 @@ def read_video_list(spec):
     try:
         return set(json.loads(text))
     except json.JSONDecodeError:
-        return {x.strip() for x in text.splitlines() if x.strip()}
+        return {x.strip() for x in text.splitlines() if x.strip() and not x.strip().startswith("#")}
 
 
 def per_video(run: Path, criterion: str, tiou=0.5):

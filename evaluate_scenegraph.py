@@ -95,6 +95,11 @@ def parse_args():
     p.add_argument("--frame_scores_dir", default=None, help="Folder of per-video score files <video_id>.json (for --frame_select scores).")
     p.add_argument("--frame_budget", default="matched", choices=["matched", "adaptive"], help="matched = same photo count as uniform (use this); adaptive = count follows the busy moments (scout only).")
     p.add_argument("--scan_features", default="auto", choices=["auto", "clip", "pixels"], help="Features for the 1 fps scan used by scout (auto = CLIP if installed, else pixels).")
+    # ---- Version 7 (docs/HARNESS_RUNBOOK.md, part "Version 7")
+    p.add_argument("--v7", action="store_true", help="Version 7, the informed agent: one call per look both sees the frames and decides the next look; code keeps a change map, a notebook and a budget, and builds the graph (videoseek/v7). The version 5 flags do not apply.")
+    p.add_argument("--v7_looks", type=int, default=4, help="Version 7: looks per video, the overview included (default 4).")
+    p.add_argument("--v7_frame_budget", default="auto", help="Version 7: frames per video; auto = 16 + 0.4 x seconds, between 32 and 72.")
+    p.add_argument("--v7_max_frames_per_look", type=int, default=32, help="Version 7: at most this many frames in one call (default 32).")
     return p.parse_args()
 
 
@@ -712,7 +717,10 @@ def evaluate_single_video(
     print(f"Running SceneGraphAgent on: {video_path.name}")
     print(f"========================================")
 
-    agent = SceneGraphAgent(
+    agent_cls = SceneGraphAgent
+    if config.get("v7"):
+        from videoseek.v7.agent import InformedAgentV7 as agent_cls
+    agent = agent_cls(
         config=config,
         video_path=str(video_path),
         subtitle_path=args.subtitle_path,
@@ -1210,6 +1218,10 @@ def main():
         "frame_scores_dir": args.frame_scores_dir,
         "frame_budget": args.frame_budget,
         "scan_features": args.scan_features,
+        "v7": args.v7,
+        "v7_looks": args.v7_looks,
+        "v7_frame_budget": args.v7_frame_budget,
+        "v7_max_frames_per_look": args.v7_max_frames_per_look,
     })
 
     # Collect videos
