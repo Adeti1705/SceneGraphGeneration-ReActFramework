@@ -174,6 +174,15 @@ def test_report(tmp, a, traj):
                  "What the agent reported for each frame", "Notebook after look 2", "The code builds the scene graph",
                  "Score against the human labels", "**Right: 2 of 3.**"):
         assert part in md, part
+    # a second video right after it is "scores only" (full record = every 3rd video)
+    import shutil
+    shutil.copytree(d, run / "vidor" / "syn2")
+    sys.argv = ["steps_report", "--run", str(run), "--out", str(tmp / "results2")]
+    rep.main()
+    r2 = tmp / "results2" / "videos" / "vidor"
+    assert (r2 / "syn" / "steps.md").is_file() and (r2 / "syn" / "trajectory.json").is_file()
+    assert not (r2 / "syn2" / "steps.md").exists() and not (r2 / "syn2" / "trajectory.json").exists()
+    assert (r2 / "syn2" / "evaluation.json").is_file()
     readme = (out / "README.md").read_text()
     assert "[syn](videos/vidor/syn/steps.md)" in readme and (out / "videos/vidor/syn/harness_log.json").is_file()
     print("steps report ok:", len(md.splitlines()), "lines for one video")

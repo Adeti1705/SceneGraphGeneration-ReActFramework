@@ -248,20 +248,23 @@ Explained step by step, with one real video, in `notes/harness_plan_v2/Version7_
 ```bash
 git pull
 bash scripts/run_harness_v5.sh setup7                  # V7 tests, no API calls (about 1 minute)
-bash scripts/run_harness_v5.sh v7 compare7 report7     # run on the 40, score, compare, write results/v7_pilot40
-bash scripts/run_harness_v5.sh publish7                # commit + push results/v7_pilot40
+bash scripts/run_harness_v5.sh v7 compare7 report7 publish7   # run on the 40, score, compare, write and PUSH results/v7_pilot40
 ```
 
 `compare7` compares version 7 with the version 5 base (`output/dev5/base`) and with Aditi's agent
 (`output/dev/ref`) on the same 40 videos (`--videos scripts/v7_pilot40.txt`), with the version 5 rule.
 
-**What `results/v7_pilot40/` holds:** `README.md` (totals, the comparison tables, one line per video
-with a link), and for every video `videos/<source>/<id>/steps.md`: the change map, the start, every
+**Results go straight to GitHub** (`publish7` commits and pushes `results/v7_pilot40/`; nothing to
+download or send). **What it holds:** `README.md` (totals, the comparison tables, one line per video),
+and, for every 3rd video of the list plus 1155_5810255954 and 1011_8212773822 (16 videos), the full
+record in `videos/<source>/<id>/steps.md`: the change map, the start, every
 look (why it was chosen, its windows, the frames shown, what the agent reported for each frame, what
 it accepted, its next move), the notebook after every look, the final graph and the score against
 the human labels, plus `harness_log.json` (every notebook), `trajectory.json` (every prompt and
 reply), `scenegraph_raw.json`, `evaluation.json`, `relation_diagnostics.json`,
-`semantic_alignment.json`, `video_info.json`. The report stops if anything looks like an API key.
+`semantic_alignment.json`, `video_info.json`. The other 24 videos keep their score files
+(`evaluation.json`, `video_info.json`, `scenegraph_raw.json`, `relation_diagnostics.json`).
+The report stops if anything looks like an API key.
 
 **Options:** `--v7_looks` (default 4), `--v7_frame_budget` (auto or a number),
 `--v7_max_frames_per_look` (default 32). If the model refuses many images in one call:

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Write the version 7 results as readable files, ready to commit. No model calls.
 
-For every video of a version 7 run it writes <out>/videos/<source>/<video_id>/steps.md: the change
+For every 3rd video of the list (--full_every 3; plus --full_also) it writes the FULL record,
+<out>/videos/<source>/<video_id>/steps.md: the change
 map, the start (backbone frames, budget), EVERY look (why it was chosen, the windows, the frames
 shown, what the agent reported for each frame, what it accepted, its next move), the NOTEBOOK
 after every look, the final graph built by the code, and the score against the human labels
 (subject / predicate / object match and time overlap for every human relation). It also copies the
 small per-video files (harness_log.json with every notebook, trajectory.json with every prompt and
 reply, scenegraph_raw.json, evaluation.json, relation_diagnostics.json, semantic_alignment.json,
-video_info.json) and writes <out>/README.md with the totals, the comparison table and one line per
-video.
+video_info.json). For the other videos it keeps only the small score files (evaluation.json,
+video_info.json, scenegraph_raw.json, relation_diagnostics.json). <out>/README.md has the totals,
+the comparison table and one line per video.
 
   python -m tools.v7.steps_report --run output/dev7/v7 --ref output/dev5/base \\
       --videos scripts/v7_pilot40.txt --compare output/harness/compare7 --out results/v7_pilot40
@@ -30,6 +32,7 @@ from videoseek.v7.agent import parse_reply  # noqa: E402
 
 COPY = ["harness_log.json", "trajectory.json", "scenegraph_raw.json", "evaluation.json",
         "relation_diagnostics.json", "semantic_alignment.json", "video_info.json"]
+SMALL = ["scenegraph_raw.json", "evaluation.json", "relation_diagnostics.json", "video_info.json"]
 SECRET = re.compile(r"(nvapi-[A-Za-z0-9_\-]{10,}|sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_\-]{30,}|hf_[A-Za-z0-9]{30,})")
 
 
@@ -250,16 +253,23 @@ def main():
     ap.add_argument("--videos", default=None, help="only these video ids (text file, one per line)")
     ap.add_argument("--compare", default=None, help="a compare_runs output folder whose results.md is copied into the README")
     ap.add_argument("--out", required=True, help="where to write (for example results/v7_pilot40)")
+    ap.add_argument("--full_every", type=int, default=3, help="full record (steps.md, every prompt, reply and notebook) for every Nth video of the list: the 1st, (N+1)th, ... (default 3; 1 = all)")
+    ap.add_argument("--full_also", default="", help="comma-separated video ids that always get the full record")
     a = ap.parse_args()
     run, out = Path(a.run), Path(a.out)
     only = read_list(a.videos)
+    order = ([x.strip() for x in Path(a.videos).read_text().splitlines() if x.strip() and not x.strip().startswith("#")]
+             if a.videos else None)
     out.mkdir(parents=True, exist_ok=True)
     rows, tot = [], {"v7": [], "ref": []}
-    for vdir in sorted(p.parent for p in run.glob("*/*/harness_log.json")):
-        if only and vdir.name not in only:
-            continue
-        if not (load(vdir / "harness_log.json", {}) or {}).get("v7"):
-            continue
+    vdirs = [p.parent for p in run.glob("*/*/harness_log.json")]
+    vdirs = [v for v in vdirs if (not only or v.name in only) and (load(v / "harness_log.json", {}) or {}).get("v7")]
+    pos = {v: i for i, v in enumerate(order)} if order else {}
+    vdirs.sort(key=lambda v: (pos.get(v.name, 10 ** 6), v.parent.name, v.name))
+    every = max(1, int(a.full_every))
+    also = {x.strip() for x in a.full_also.split(",") if x.strip()}
+    full = {v.name for i, v in enumerate(vdirs) if i % every == 0} | also
+    for vdir in vdirs:
         source = vdir.parent.name
         ref_eval = None
         if a.ref:
@@ -267,15 +277,17 @@ def main():
             ref_eval = (re_.get("lenient") or {}).get("0.5")
         dest = out / "videos" / source / vdir.name
         dest.mkdir(parents=True, exist_ok=True)
-        (dest / "steps.md").write_text(video_md(vdir, source, ref_eval), encoding="utf-8")
-        for f in COPY:
+        is_full = vdir.name in full
+        if is_full:
+            (dest / "steps.md").write_text(video_md(vdir, source, ref_eval), encoding="utf-8")
+        for f in (COPY if is_full else SMALL):
             if (vdir / f).is_file():
                 shutil.copy2(vdir / f, dest / f)
         ev = (load(vdir / "evaluation.json", {}) or {}).get("lenient", {}).get("0.5") or {}
         info = load(vdir / "video_info.json", {}) or {}
         hl = load(vdir / "harness_log.json", {}) or {}
         rows.append((source, vdir.name, info.get("duration"), len(hl["v7"].get("looks", [])), hl.get("frames_sent"),
-                     info.get("total_model_calls"), ev, ref_eval, hl["v7"].get("finish_reason")))
+                     info.get("total_model_calls"), ev, ref_eval, hl["v7"].get("finish_reason"), is_full))
         if ev:
             tot["v7"].append(ev)
         if ref_eval:
@@ -302,15 +314,19 @@ def main():
         R.append(f"| reference ({a.ref}) | {len(tot['ref'])} | {mean(tot['ref'], 'recall'):.1f} | {mean(tot['ref'], 'precision'):.1f} | - | - |")
     if a.compare and (Path(a.compare) / "results.md").is_file():
         R += ["", "## Comparison (tools/harness/compare_runs.py, the version 5 rule)\n", (Path(a.compare) / "results.md").read_text()]
-    R += ["", "## Every video (click for every step: change map, each look, each notebook, the graph, the score)\n",
+    R += ["", f"## Every video ({len(full & {r[1] for r in rows})} with the full record: click the name for every step: "
+          "change map, each look with its questions, what the agent saw in each frame, each notebook, the graph, the score)\n",
           "| Source | Video | Length (s) | Looks | Frames | Calls | V7 recall | V7 precision | Reference recall | Finish |",
           "|---|---|---|---|---|---|---|---|---|---|"]
-    for s, v, d, lks, fr, c, ev, rf, fin in rows:
+    for s, v, d, lks, fr, c, ev, rf, fin, isf in rows:
         ref_r = "%.1f" % (100 * rf.get("recall", 0)) if rf else "-"
-        R.append(f"| {s} | [{v}](videos/{s}/{v}/steps.md) | {d} | {lks} | {fr} | {c} | "
+        name = f"[{v}](videos/{s}/{v}/steps.md)" if isf else f"{v} (scores only)"
+        R.append(f"| {s} | {name} | {d} | {lks} | {fr} | {c} | "
                  f"{100 * ev.get('recall', 0):.1f} | {100 * ev.get('precision', 0):.1f} | {ref_r} | {cell(fin)} |")
-    R += ["", "Each video folder also holds harness_log.json (every notebook), trajectory.json (every prompt and reply), "
-          "scenegraph_raw.json, evaluation.json, relation_diagnostics.json, semantic_alignment.json and video_info.json."]
+    R += ["", f"Full record = one video in every {every} of the list (the 1st, then every {every}th after it)" + (f" plus {', '.join(sorted(also))}" if also else "")
+          + ": steps.md, harness_log.json (every notebook), trajectory.json (every prompt, question and reply), "
+          "scenegraph_raw.json, evaluation.json, relation_diagnostics.json, semantic_alignment.json, video_info.json. "
+          "The other videos keep evaluation.json, video_info.json, scenegraph_raw.json and relation_diagnostics.json."]
     (out / "README.md").write_text("\n".join(R) + "\n", encoding="utf-8")
     for f in ("run_info.json", "config_used.json", "metrics_report.json"):
         if (run / f).is_file():
@@ -318,7 +334,7 @@ def main():
     bad = [str(p) for p in out.rglob("*") if p.is_file() and SECRET.search(p.read_text(errors="ignore"))]
     if bad:
         raise SystemExit(f"STOP: something that looks like an API key is in {bad[:3]}; nothing should be committed.")
-    print(f"wrote {out}/README.md and {len(rows)} video folders (no keys found)")
+    print(f"wrote {out}/README.md and {len(rows)} video folders, {sum(r[-1] for r in rows)} with the full record (no keys found)")
 
 
 if __name__ == "__main__":

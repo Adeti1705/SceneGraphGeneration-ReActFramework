@@ -121,7 +121,8 @@ for step in "$@"; do
       "$PY" -m tools.harness.compare_runs --reference "$OUT/ref" --runs $(existing "$OUT/ref2" "$OUT5/base" "$OUT7/v7") --videos "$PILOT" --out output/harness/compare7_vs_ref ;;
     report7)
       # every step of every video as readable files (steps.md) + the per-video logs, ready to commit
-      "$PY" -m tools.v7.steps_report --run "$OUT7/v7" --ref "$OUT5/base" --videos "$PILOT" --compare output/harness/compare7 --out results/v7_pilot40
+      "$PY" -m tools.v7.steps_report --run "$OUT7/v7" --ref "$OUT5/base" --videos "$PILOT" --compare output/harness/compare7 --out results/v7_pilot40 \
+        --full_every 3 --full_also 1155_5810255954,1011_8212773822
       [[ -d output/harness/compare7_vs_ref ]] && cp output/harness/compare7_vs_ref/results.md results/v7_pilot40/compare_vs_aditi_ref.md
       [[ -d output/harness/compare7 ]] && cp output/harness/compare7/results.md results/v7_pilot40/compare_vs_v5_base.md
       true ;;
